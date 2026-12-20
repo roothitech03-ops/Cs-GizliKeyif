@@ -229,43 +229,61 @@ class HdPornFull : MainAPI() {
                 .firstOrNull()
         }
 
+        var diagUrl = pageUrl
+        var reason = "noIframe"
+
         if (playerUrl != null) {
-            Log.d(name, "Player embed: $playerUrl (mobilePlayerextract UA=$MOBILE_PLAYER_UA)")
-            val embed = fetchEmbed(playerUrl, pageUrl)
-            if (embed == null) {
-                Log.e(name, "Embed page failed: $playerUrl")
+            diagUrl = playerUrl
+            Log.d(name, "Player embed: $playerUrl")
+
+            // 1) The embed in the WebView: the same path the home page uses, native agent.
+            var wvPage: EmbedPage? = null
+            var wvError: String? = null
+            try {
+                wvPage = fetchEmbedInWebView(playerUrl)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                wvError = e.javaClass.simpleName
+                Log.e(name, "Embed WebView failed: $wvError ${e.message}")
+            }
+            val wvStreams = streamsFrom(wvPage?.html, wvPage?.hits.orEmpty())
+            if (wvPage != null && wvStreams.isNotEmpty()) {
+                // The link headers must carry the agent that opened the embed: the WebView's.
+                val ua = wvPage.ua.takeIf { it.isNotBlank() } ?: sessionUserAgent ?: MOBILE_PLAYER_UA
+                sessionUserAgent = ua
+                Log.d(name, "Embed via WebView: ${wvPage.finalUrl}, ${wvStreams.size} streams, ua=$ua")
+                emitStreams(wvStreams, wvPage.finalUrl, ua, callback)
+                found = true
             } else {
-                val (embedUrl, embedHtml) = embed
-                Log.d(name, "Embed final URL: $embedUrl")
-                // The signed HLS token belongs to the user agent that opened the embed and
-                // expires in about a minute, so emit the link at once, with no extra GET.
-                val streams = HdPornFullExtractor.extractStreams(embedHtml)
-                for (streamUrl in streams) {
-                    Log.d(name, "Emitting stream $streamUrl")
-                    callback.invoke(
-                        newExtractorLink(
-                            source = name,
-                            name = "$name - LuluStream",
-                            url = streamUrl,
-                            type = if (streamUrl.contains(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-                        ) {
-                            this.referer = embedUrl
-                            this.quality = Qualities.Unknown.value
-                            this.headers = mapOf(
-                                "User-Agent" to MOBILE_PLAYER_UA,
-                                "Referer" to embedUrl,
-                                "Accept" to "*/*"
-                            )
-                        }
-                    )
-                    found = true
+                // 2) Plain fetch with the fixed player user agent.
+                var plain: EmbedPage? = null
+                var plainCode = -1
+                var plainError: String? = null
+                try {
+                    val (page, code) = fetchEmbedPlain(playerUrl, pageUrl)
+                    plain = page
+                    plainCode = code
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    plainError = e.javaClass.simpleName
+                    Log.e(name, "Embed request failed: $plainError ${e.message}")
                 }
-                if (!found) {
-                    Log.e(name, "No stream unpacked from $embedUrl, trying the extractors")
-                    loadExtractor(playerUrl, pageUrl, subtitleCallback, { link ->
-                        found = true
-                        callback.invoke(link)
-                    })
+                val plainStreams = streamsFrom(plain?.html, emptyList())
+                if (plain != null && plainStreams.isNotEmpty()) {
+                    Log.d(name, "Embed via plain fetch: ${plain.finalUrl}, ${plainStreams.size} streams")
+                    emitStreams(plainStreams, plain.finalUrl, MOBILE_PLAYER_UA, callback)
+                    found = true
+                } else {
+                    val chars = listOfNotNull(wvPage?.html?.length, plain?.html?.length).maxOrNull() ?: 0
+                    reason = when {
+                        plain == null && wvPage == null && (plainError != null || wvError != null) ->
+                            "embedErr:" + (plainError ?: wvError ?: "unknown")
+                        plain == null -> "noEmbed:$plainCode(wv=${wvPage?.html?.length ?: 0}ch)"
+                        else -> "noStream:${chars}ch"
+                    }
+                    Log.e(name, "Embed gave no stream: $reason ($playerUrl)")
                 }
             }
         } else {
@@ -293,14 +311,219 @@ class HdPornFull : MainAPI() {
             }
         }
 
+        // No stream at all: emit one diagnostic link so the reason is visible on screen.
+        if (!found) {
+            val diagName = "DEBUG: $reason"
+            Log.e(name, "loadLinks diagnostic: $diagName -> $diagUrl")
+            callback.invoke(
+                newExtractorLink(
+                    source = name,
+                    name = diagName,
+                    url = diagUrl,
+                    type = ExtractorLinkType.VIDEO
+                ) {
+                    this.referer = pageUrl
+                    this.quality = Qualities.Unknown.value
+                }
+            )
+            found = true
+        }
+
         return found
     }
 
+    /** One embed page as opened: the HTML, the URL it ended on, the agent and .m3u8 hits. */
+    private data class EmbedPage(
+        val html: String,
+        val finalUrl: String,
+        val ua: String,
+        val hits: List<String> = emptyList()
+    )
+
+    /** Stream candidates: unpacked from the HTML plus every .m3u8 URL the WebView asked for. */
+    private fun streamsFrom(html: String?, hits: List<String>): List<String> {
+        val out = LinkedHashSet<String>()
+        if (!html.isNullOrBlank()) out.addAll(HdPornFullExtractor.extractStreams(html))
+        for (hit in hits) {
+            if (hit.isNotBlank() && hit.contains(".m3u8", true)) out.add(hit)
+        }
+        return out.toList()
+    }
+
+    /** Emits the links at once: the signed token expires fast, so there is no verify GET. */
+    private suspend fun emitStreams(
+        streams: List<String>,
+        embedUrl: String,
+        ua: String,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        for (streamUrl in streams) {
+            Log.d(name, "Emitting stream $streamUrl (ua=$ua, referer=$embedUrl)")
+            callback.invoke(
+                newExtractorLink(
+                    source = name,
+                    name = "$name - LuluStream",
+                    url = streamUrl,
+                    type = if (streamUrl.contains(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                ) {
+                    this.referer = embedUrl
+                    this.quality = Qualities.Unknown.value
+                    this.headers = mapOf(
+                        "User-Agent" to ua,
+                        "Referer" to embedUrl,
+                        "Accept" to "*/*"
+                    )
+                }
+            )
+        }
+    }
+
+    /**
+     * Opens the embed page in the WebView path the home page uses: native user agent,
+     * attached to the Activity, images on, one solve at a time. Waits for onPageFinished
+     * plus three seconds, then returns the HTML and every .m3u8 URL the page requested.
+     */
+    private suspend fun fetchEmbedInWebView(url: String): EmbedPage? {
+        val acquired = withTimeoutOrNull(SOLVE_WAIT_MS) {
+            solveMutex.lock()
+            true
+        } ?: false
+        if (!acquired) {
+            Log.e(name, "Embed WebView: solve mutex busy for $url")
+            return null
+        }
+        return try {
+            val activity = topActivity()
+            val context = activity ?: appContext()
+            if (context == null) {
+                Log.e(name, "Embed WebView: no context available")
+                null
+            } else {
+                embedWithWebView(context, activity, url)
+            }
+        } finally {
+            solveMutex.unlock()
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private suspend fun embedWithWebView(context: Context, activity: Activity?, url: String): EmbedPage? =
+        withTimeoutOrNull(EMBED_WEBVIEW_TIMEOUT_MS + 3000L) {
+            suspendCancellableCoroutine { cont ->
+                Handler(Looper.getMainLooper()).post {
+                    val done = AtomicBoolean(false)
+                    var viewRef: WebView? = null
+                    var destroyed = false
+                    val hits = java.util.Collections.synchronizedList(mutableListOf<String>())
+
+                    fun destroyView() {
+                        if (destroyed) return
+                        destroyed = true
+                        val view = viewRef
+                        viewRef = null
+                        if (view != null) {
+                            runCatching { view.stopLoading() }
+                            runCatching { (view.parent as? ViewGroup)?.removeView(view) }
+                            runCatching { view.destroy() }
+                        }
+                    }
+
+                    fun finish(page: EmbedPage?) {
+                        if (!done.compareAndSet(false, true)) return
+                        destroyView()
+                        if (cont.isActive) cont.resume(page)
+                    }
+
+                    val view = try {
+                        if (activity != null) WebView(activity) else WebView(context.applicationContext)
+                    } catch (e: Exception) {
+                        Log.e(name, "Embed WebView could not be created: ${e.message}")
+                        finish(null)
+                        return@post
+                    }
+                    viewRef = view
+                    view.settings.javaScriptEnabled = true
+                    view.settings.domStorageEnabled = true
+                    view.settings.loadsImagesAutomatically = true
+                    view.settings.blockNetworkImage = false
+                    view.settings.cacheMode = WebSettings.LOAD_DEFAULT
+                    // No userAgentString line: the native agent has the matching hints.
+                    runCatching { CookieManager.getInstance().setAcceptCookie(true) }
+                    runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(view, true) }
+
+                    if (activity != null) {
+                        try {
+                            val parent = (activity.window?.decorView as? ViewGroup)
+                                ?: activity.findViewById<ViewGroup>(android.R.id.content)
+                            if (parent != null) {
+                                view.alpha = 0.01f
+                                parent.addView(view, ViewGroup.LayoutParams(1, 1))
+                            }
+                        } catch (e: Exception) {
+                            Log.e(name, "Embed WebView attach failed: ${e.message}")
+                        }
+                    }
+
+                    view.webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(
+                            view: WebView,
+                            request: WebResourceRequest?
+                        ): WebResourceResponse? {
+                            val u = request?.url?.toString()
+                            if (u != null && u.contains(".m3u8", true)) {
+                                if (!hits.contains(u)) {
+                                    hits.add(u)
+                                    Log.d(name, "Embed WebView requested $u")
+                                }
+                            }
+                            return super.shouldInterceptRequest(view, request)
+                        }
+
+                        override fun onPageFinished(view: WebView, pageUrl: String?) {
+                            if (done.get()) return
+                            // Three seconds for the player script to build the stream URL.
+                            view.postDelayed({
+                                if (done.get() || !cont.isActive) return@postDelayed
+                                view.evaluateJavascript(
+                                    "(function(){return JSON.stringify({t:document.title||'',u:location.href||'',h:document.documentElement.outerHTML});})()"
+                                ) { raw ->
+                                    val inner = runCatching { JSONObject("{\"v\":$raw}").getString("v") }.getOrNull()
+                                    val obj = inner?.let { runCatching { JSONObject(it) }.getOrNull() }
+                                    val html = obj?.optString("h")?.takeIf { it.isNotEmpty() }
+                                    val title = obj?.optString("t").orEmpty()
+                                    val finalUrl = obj?.optString("u")?.takeIf { it.startsWith("http") }
+                                        ?: pageUrl ?: url
+                                    val ua = runCatching { view.settings.userAgentString }.getOrNull().orEmpty()
+                                    Log.d(
+                                        name,
+                                        "Embed WebView $finalUrl -> ${html?.length ?: 0} chars, " +
+                                            "title='$title', m3u8=${hits.size}, ua=$ua"
+                                    )
+                                    finish(html?.let { EmbedPage(it, finalUrl, ua, hits.toList()) })
+                                }
+                            }, EMBED_JS_DELAY_MS)
+                        }
+                    }
+
+                    view.loadUrl(url)
+                    view.postDelayed({ finish(null) }, EMBED_WEBVIEW_TIMEOUT_MS)
+
+                    cont.invokeOnCancellation {
+                        Handler(Looper.getMainLooper()).post {
+                            done.set(true)
+                            destroyView()
+                        }
+                    }
+                }
+            }
+        }
+
     /**
      * Opens the embed page with a plain OkHttp call that sends one fixed user agent on the
-     * whole redirect chain. Returns the final URL and the HTML.
+     * whole redirect chain. Returns the last EmbedPage (or null when the body is empty) and
+     * the HTTP code.
      */
-    private suspend fun fetchEmbed(url: String, referer: String): Pair<String, String>? = try {
+    private suspend fun fetchEmbedPlain(url: String, referer: String): Pair<EmbedPage?, Int> {
         val request = Request.Builder()
             .url(url)
             .header("User-Agent", MOBILE_PLAYER_UA)
@@ -311,14 +534,11 @@ class HdPornFull : MainAPI() {
         app.baseClient.newCall(request).execute().use { response ->
             val finalUrl = response.request.url.toString()
             val body = response.body.string()
-            Log.d(name, "Embed $url -> HTTP ${response.code}, final $finalUrl")
-            if (body.isNullOrBlank()) null else finalUrl to body
+            val code = response.code
+            Log.d(name, "Embed $url -> HTTP $code, final $finalUrl (${body.length} chars)")
+            val page = if (body.isNullOrBlank()) null else EmbedPage(body, finalUrl, MOBILE_PLAYER_UA)
+            return page to code
         }
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        Log.e(name, "Embed request failed for $url: ${e.message}")
-        null
     }
 
     private fun cleanTitle(raw: String): String = raw
@@ -795,6 +1015,9 @@ class HdPornFull : MainAPI() {
         const val BLOCK_AFTER_FAILURE_MS = 45_000L
         const val POLL_MS = 1_200L
         const val MAX_WEBVIEW_LOADS = 2
+        /** Wait after onPageFinished before the embed HTML is read. */
+        const val EMBED_JS_DELAY_MS = 3_000L
+        const val EMBED_WEBVIEW_TIMEOUT_MS = 25_000L
 
         /** One challenge solve at a time. The others wait here and reuse the cookie. */
         private val solveMutex = Mutex()
