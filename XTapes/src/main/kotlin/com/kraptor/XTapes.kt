@@ -4,6 +4,8 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.webkit.CookieManager
+import android.webkit.WebSettings
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -16,10 +18,13 @@ import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.utils.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URI
 import java.net.URLEncoder
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
 class XTapes : MainAPI() {
@@ -73,17 +78,19 @@ class XTapes : MainAPI() {
             "${path.trimEnd('/')}/page/$page/$query"
         }
 
-        val response = app.get(url, headers = browserHeaders, allowRedirects = true)
-        val finalPageUrl = response.url
-        val document = response.document
-        val blockedByChallenge = document.isSecurityChallenge()
-        if (blockedByChallenge) {
+        val page = fetchPage(url)
+        if (page == null) {
+            Log.e("XTapes", "No HTML for listing $url; returning an empty section")
+            return emptySection(request.name)
+        }
+        val finalPageUrl = page.url
+        val document = page.document
+        if (document.isSecurityChallenge()) {
             Log.e("XTapes", "Cloudflare security challenge blocked video listing: $url")
+            return emptySection(request.name)
         }
-        val home = if (blockedByChallenge) emptyList() else {
-            document.select("ul.listing-tube li, ul.listing-videos li")
-                .mapNotNull { it.toSearchResult(finalPageUrl) }
-        }
+        val home = document.select("ul.listing-tube li, ul.listing-videos li")
+            .mapNotNull { it.toSearchResult(finalPageUrl) }
         Log.d("XTapes", "Loaded ${home.size} video cards from $finalPageUrl")
         return newHomePageResponse(
             list = HomePageList(
@@ -94,6 +101,11 @@ class XTapes : MainAPI() {
             hasNext = home.isNotEmpty() && document.hasNextPage()
         )
     }
+
+    private fun emptySection(name: String): HomePageResponse = newHomePageResponse(
+        list = HomePageList(name = name, list = emptyList(), isHorizontalImages = true),
+        hasNext = false
+    )
 
     private fun Document.isSecurityChallenge(): Boolean =
         title().contains("just a moment", ignoreCase = true) ||
@@ -133,23 +145,26 @@ class XTapes : MainAPI() {
 
     override suspend fun search(query: String): List<SearchResponse> {
         val encodedQuery = URLEncoder.encode(query, Charsets.UTF_8.name())
-        val response = app.get("$mainUrl/?s=$encodedQuery", headers = browserHeaders, allowRedirects = true)
-        val document = response.document
-        if (document.isSecurityChallenge()) {
+        val page = fetchPage("$mainUrl/?s=$encodedQuery")
+        if (page == null) {
+            Log.e("XTapes", "No HTML for search results")
+            return emptyList()
+        }
+        if (page.document.isSecurityChallenge()) {
             Log.e("XTapes", "Cloudflare security challenge blocked search results")
             return emptyList()
         }
-        return document.select("ul.listing-tube li, ul.listing-videos li")
-            .mapNotNull { it.toSearchResult(response.url) }
+        return page.document.select("ul.listing-tube li, ul.listing-videos li")
+            .mapNotNull { it.toSearchResult(page.url) }
     }
 
     override suspend fun quickSearch(query: String): List<SearchResponse>? = search(query)
 
     override suspend fun load(url: String): LoadResponse? {
         val requestedPageUrl = resolveUrl(mainUrl, url) ?: return null
-        val response = app.get(requestedPageUrl, headers = browserHeaders, allowRedirects = true)
-        val pageUrl = response.url
-        val document = response.document
+        val page = fetchPage(requestedPageUrl) ?: return null
+        val pageUrl = page.url
+        val document = page.document
         val title = document.selectFirst("h1")?.text()?.trim()
             ?.takeIf { it.isNotBlank() }
             ?: document.selectFirst("meta[property=og:title]")?.attr("content")?.trim()
@@ -212,27 +227,13 @@ class XTapes : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val requestedPageUrl = resolveUrl(mainUrl, data) ?: return false
-        val response = app.get(requestedPageUrl, headers = browserHeaders, allowRedirects = true)
-        val pageUrl = response.url
-        var document = response.document
-        // Cloudflare hard-blocks non-browser TLS fingerprints with HTTP 403 (tiny plain-text
-        // body) which isSecurityChallenge() cannot detect. A real WebView uses Chrome's TLS
-        // stack and passes, so go straight to the WebView fallback when blocked.
-        if (response.code == 403 || document.isSecurityChallenge()) {
-            val finalHost = runCatching { URI(pageUrl).host }.getOrNull()
-            val requestedHost = runCatching { URI(requestedPageUrl).host }.getOrNull()
-            Log.e("XTapes", "Playback page blocked by Cloudflare (HTTP ${response.code}); requested=$requestedHost, final=$finalHost; rendering via WebView to extract players")
-            // Render the page in a real WebView (passes Cloudflare) and parse the result,
-            // so the 74k.io / 88z.io player iframes are found and extracted normally.
-            val renderedHtml = getRenderedHtmlViaWebView(pageUrl)
-            if (renderedHtml != null) {
-                document = Jsoup.parse(renderedHtml, pageUrl)
-                Log.d("XTapes", "Got rendered HTML via WebView (${renderedHtml.length} chars); continuing extraction")
-            } else {
-                Log.e("XTapes", "Rendered HTML unavailable; using stream interception only")
-                return extractViaWebView(pageUrl, callback)
-            }
+        val page = fetchPage(requestedPageUrl)
+        if (page == null) {
+            Log.e("XTapes", "Playback page unavailable (Cloudflare); using stream interception only")
+            return extractViaWebView(requestedPageUrl, callback)
         }
+        val pageUrl = page.url
+        var document = page.document
         val pageHtml = document.html()
         var foundLink = false
         val reportLink: (ExtractorLink) -> Unit = { link ->
@@ -282,7 +283,7 @@ class XTapes : MainAPI() {
         if (embed74k != null) {
             try {
                 Log.d("XTapes", "Found 74k.io player host: ${URI(embed74k).host}")
-                val embedDocument = app.get(embed74k, referer = pageUrl, headers = browserHeaders).document
+                val embedDocument = app.get(embed74k, referer = pageUrl, headers = directHeaders(embed74k)).document
                 val embedBlockedByChallenge = embedDocument.isSecurityChallenge()
                 if (embedBlockedByChallenge) {
                     embed74kBlockedByChallenge = true
@@ -407,74 +408,262 @@ class XTapes : MainAPI() {
      * traffic. A WebView uses Chrome's TLS fingerprint, so it passes Cloudflare's bot checks
      * that block OkHttp-based requests (HTTP 403). Same pattern as the 18EU provider.
      */
-    @SuppressLint("SetJavaScriptEnabled")
-    /**
-     * Renders a Cloudflare-blocked page in a real WebView and returns its HTML once the
-     * video iframes have appeared. Returns null on timeout/failure.
-     */
-    private suspend fun getRenderedHtmlViaWebView(pageUrl: String): String? {
-        val context = runCatching {
-            Class.forName("android.app.ActivityThread")
-                .getMethod("currentApplication")
-                .invoke(null) as? Context
-        }.getOrNull() ?: return null
+    private suspend fun getRenderedHtmlViaWebView(pageUrl: String): String? =
+        renderBlockedPage(pageUrl, READY_JS)
 
-        return suspendCancellableCoroutine { cont ->
-            Handler(Looper.getMainLooper()).post {
-                val webView = WebView(context).apply {
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.userAgentString = browserHeaders.getValue("User-Agent")
+    // ---------------------------------------------------------- network layer
+
+    /** Cookies and user agent of the WebView that passed the challenge. */
+    @Volatile private var cachedCookie: String? = null
+    @Volatile private var webViewUserAgent: String? = null
+    @Volatile private var webViewBlockedUntil = 0L
+    @Volatile private var webViewFailures = 0
+
+    /** At most three WebViews at the same time; every other request fails fast. */
+    private val webViewSlots = Semaphore(3)
+
+    private data class HtmlResult(val html: String, val finalUrl: String)
+
+    private data class FetchedPage(val url: String, val document: Document)
+
+    private fun isChallengeHtml(html: String): Boolean {
+        val head = html.take(4000).lowercase()
+        return head.contains("just a moment") ||
+            head.contains("cf-mitigated") ||
+            head.contains("challenge-platform") ||
+            head.contains("cf_chl_opt") ||
+            head.contains("verify you are human") ||
+            head.contains("attention required")
+    }
+
+    /**
+     * Plain HTTP first with a short timeout. On a challenge the page is loaded in a
+     * WebView. Returns null quickly, so a slow section never holds the home screen.
+     */
+    private suspend fun fetchHtml(url: String): HtmlResult? {
+        directFetch(url)?.let { return it }
+
+        val rendered = renderBlockedPage(url, READY_JS)
+        if (rendered != null && !isChallengeHtml(rendered)) {
+            cachedCookie = cookieFor(url)
+            return HtmlResult(rendered, url)
+        }
+        if (rendered != null) Log.e("XTapes", "WebView still returned a challenge page for $url")
+
+        // Retry plain HTTP now that cookies and user agent come from the WebView.
+        return directFetch(url)
+    }
+
+    private suspend fun fetchPage(url: String): FetchedPage? {
+        val result = fetchHtml(url) ?: return null
+        return FetchedPage(result.finalUrl, Jsoup.parse(result.html, result.finalUrl))
+    }
+
+    private suspend fun directFetch(url: String, referer: String? = null): HtmlResult? {
+        val headers = directHeaders(url)
+        return try {
+            val response = withTimeoutOrNull(DIRECT_TIMEOUT_MS) {
+                app.get(url, headers = headers, referer = referer, allowRedirects = true)
+            }
+            if (response == null) {
+                Log.e("XTapes", "HTTP timeout for $url (${DIRECT_TIMEOUT_MS} ms)")
+                return null
+            }
+            val body = response.text
+            val blocked = response.code == 403 || isChallengeHtml(body)
+            Log.d(
+                "XTapes",
+                "HTTP $url -> ${response.code} (${body.length} chars, challenge=$blocked, cookie=${!cachedCookie.isNullOrBlank()})"
+            )
+            if (blocked) null else HtmlResult(body, response.url)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e("XTapes", "HTTP request failed for $url: ${e.message}")
+            null
+        }
+    }
+
+    private fun cookieFor(url: String): String? = runCatching {
+        CookieManager.getInstance().getCookie(url)
+    }.getOrNull()?.takeIf { it.isNotBlank() } ?: cachedCookie
+
+    /**
+     * Cloudflare ties its clearance to the user agent and the IP, so later plain requests
+     * carry the WebView's own user agent and its cookies.
+     */
+    private fun directHeaders(url: String): Map<String, String> {
+        val ua = webViewUserAgent
+        val base = if (ua.isNullOrBlank()) browserHeaders else browserHeaders + ("User-Agent" to ua)
+        val cookie = cookieFor(url)
+        return if (cookie.isNullOrBlank()) base else base + ("Cookie" to cookie)
+    }
+
+    private fun appContext(): Context? = runCatching {
+        Class.forName("android.app.ActivityThread")
+            .getMethod("currentApplication")
+            .invoke(null) as? Context
+    }.getOrNull()
+
+    /**
+     * Loads [url] itself in a WebView (no fetch() inside the page, no user agent override)
+     * and returns the rendered HTML. Hard limit [RENDER_TIMEOUT_MS], then null.
+     */
+    private suspend fun renderBlockedPage(url: String, readyJs: String): String? {
+        if (System.currentTimeMillis() < webViewBlockedUntil) {
+            Log.e("XTapes", "WebView skipped after recent failures: $url")
+            return null
+        }
+        val context = appContext() ?: run {
+            Log.e("XTapes", "WebView: no application context available")
+            return null
+        }
+        val acquired = withTimeoutOrNull(SLOT_WAIT_MS) {
+            webViewSlots.acquire()
+            true
+        } ?: false
+        if (!acquired) {
+            Log.e("XTapes", "WebView busy, giving up fast on $url")
+            return null
+        }
+        return try {
+            val html = renderWithWebView(context, url, readyJs, RENDER_TIMEOUT_MS)
+            if (html == null) {
+                webViewFailures += 1
+                // Two failures in a row: do not pay the timeout for every section.
+                if (webViewFailures >= 2) {
+                    webViewBlockedUntil = System.currentTimeMillis() + BLOCK_AFTER_FAILURE_MS
+                    Log.e("XTapes", "WebView disabled for ${BLOCK_AFTER_FAILURE_MS / 1000}s after failures")
                 }
-                val startTime = System.currentTimeMillis()
-                val maxWaitMs = 25_000L
-                fun poll() {
-                    if (!cont.isActive) return
-                    // Ready only when the FAST player iframe (sextapes.to / 74k.io) is in
-                    // the DOM. The slow 88z.io iframe loads first; grabbing the HTML then
-                    // missed the fast player entirely, leaving only the WebView source.
-                    webView.evaluateJavascript(
-                        "(function(){var fs=document.querySelectorAll('iframe');var slow=false;for(var i=0;i<fs.length;i++){var s=(fs[i].getAttribute('src')||'')+(fs[i].getAttribute('data-src')||'');if(s.indexOf('sextapes.to')>=0||s.indexOf('74k.io')>=0){return 'ready';}if(s.indexOf('88z.io')>=0){slow=true;}}return slow?'slow':(fs.length>0?'some':'none');})()"
-                    ) { state ->
-                        if (!cont.isActive) return@evaluateJavascript
-                        val elapsed = System.currentTimeMillis() - startTime
-                        // Only-88z pages are accepted after 12s so they don't wait forever.
-                        val ready = state?.contains("ready") == true ||
-                            (state?.contains("slow") == true && elapsed >= 12_000)
-                        if (ready || elapsed >= maxWaitMs) {
-                            webView.evaluateJavascript("document.documentElement.outerHTML") { html ->
-                                if (cont.isActive) {
-                                    val decoded = runCatching {
-                                        JSONObject("{\"v\":$html}").getString("v")
-                                    }.getOrNull()
-                                    cont.resume(decoded)
-                                }
-                                webView.destroy()
+            } else {
+                webViewFailures = 0
+            }
+            html
+        } finally {
+            webViewSlots.release()
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private suspend fun renderWithWebView(
+        context: Context,
+        url: String,
+        readyJs: String,
+        timeoutMs: Long
+    ): String? = withTimeoutOrNull(timeoutMs + 3000L) {
+        suspendCancellableCoroutine { cont ->
+            Handler(Looper.getMainLooper()).post {
+                val done = AtomicBoolean(false)
+                var viewRef: WebView? = null
+                var destroyed = false
+
+                fun destroyView() {
+                    if (destroyed) return
+                    destroyed = true
+                    val view = viewRef
+                    viewRef = null
+                    if (view != null) {
+                        runCatching { view.stopLoading() }
+                        runCatching { view.destroy() }
+                    }
+                }
+
+                // Only one path may resume: the HTML callback, the timeout or a cancel.
+                fun finish(html: String?) {
+                    if (!done.compareAndSet(false, true)) return
+                    destroyView()
+                    if (cont.isActive) cont.resume(html)
+                }
+
+                val view = try {
+                    WebView(context.applicationContext)
+                } catch (e: Exception) {
+                    Log.e("XTapes", "WebView could not be created: ${e.message}")
+                    finish(null)
+                    return@post
+                }
+                viewRef = view
+                view.settings.javaScriptEnabled = true
+                view.settings.domStorageEnabled = true
+                view.settings.loadsImagesAutomatically = false
+                view.settings.blockNetworkImage = true
+                view.settings.cacheMode = WebSettings.LOAD_DEFAULT
+                // No user agent override: Cloudflare binds its clearance to this agent.
+                runCatching { webViewUserAgent = view.settings.userAgentString }
+                runCatching { CookieManager.getInstance().setAcceptCookie(true) }
+                runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(view, true) }
+
+                val start = System.currentTimeMillis()
+                lateinit var poll: Runnable
+
+                poll = Runnable {
+                    if (done.get() || !cont.isActive) return@Runnable
+                    view.evaluateJavascript(readyJs) { state ->
+                        if (done.get() || !cont.isActive) return@evaluateJavascript
+                        val elapsed = System.currentTimeMillis() - start
+                        val ready = state?.contains("ready") == true
+                        val empty = state?.contains("empty") == true && elapsed >= EMPTY_GRACE_MS
+                        if (ready || empty || elapsed >= timeoutMs) {
+                            view.evaluateJavascript("document.documentElement.outerHTML") { raw ->
+                                val html = runCatching {
+                                    JSONObject("{\"v\":$raw}").getString("v")
+                                }.getOrNull()
+                                Log.d(
+                                    "XTapes",
+                                    "WebView $url -> ${html?.length ?: 0} chars after ${System.currentTimeMillis() - start} ms (ready=$ready)"
+                                )
+                                finish(html)
                             }
                         } else {
-                            webView.postDelayed({ poll() }, 2000)
+                            view.postDelayed(poll, POLL_MS)
                         }
                     }
                 }
-                webView.webViewClient = object : WebViewClient() {
+
+                view.webViewClient = object : WebViewClient() {
                     override fun onPageFinished(view: WebView, url: String?) {
+                        if (done.get()) return
                         // Mute any media in the rendered page so no audio leaks.
                         view.evaluateJavascript(
                             "document.querySelectorAll('video,audio').forEach(function(e){try{e.muted=true;e.volume=0;}catch(x){}});",
                             null
                         )
-                        view.postDelayed({ poll() }, 3000)
+                        view.postDelayed(poll, 1000L)
                     }
                 }
-                webView.loadUrl(pageUrl)
-                Handler(Looper.getMainLooper()).postDelayed({
-                    if (cont.isActive) {
-                        cont.resume(null)
-                        webView.destroy()
+
+                view.loadUrl(url)
+                view.postDelayed(poll, 1500L)
+                view.postDelayed({ finish(null) }, timeoutMs + 1000L)
+
+                cont.invokeOnCancellation {
+                    Handler(Looper.getMainLooper()).post {
+                        done.set(true)
+                        runCatching { view.removeCallbacks(poll) }
+                        destroyView()
                     }
-                }, maxWaitMs + 5000)
+                }
             }
         }
+    }
+
+    private val READY_JS = """(function(){var t=(document.title||'').toLowerCase();
+if(t.indexOf('just a moment')>=0||t.indexOf('attention required')>=0||t.indexOf('verifying')>=0)return 'wait';
+if(document.querySelector('ul.listing-tube li')||document.querySelector('ul.listing-videos li'))return 'ready';
+if(document.querySelector('div.video-player')||document.querySelector('video'))return 'ready';
+if(document.querySelector('iframe[src]')||document.querySelector('iframe[data-src]'))return 'ready';
+var b=document.body?(document.body.innerText||'').toLowerCase():'';
+if(b.indexOf('verify you are human')>=0||b.indexOf('checking your browser')>=0)return 'wait';
+if(document.readyState==='complete'&&b.length>200)return 'empty';
+return 'wait';})()"""
+
+    private companion object {
+        const val DIRECT_TIMEOUT_MS = 9_000L
+        const val RENDER_TIMEOUT_MS = 16_000L
+        const val SLOT_WAIT_MS = 3_000L
+        const val BLOCK_AFTER_FAILURE_MS = 45_000L
+        const val EMPTY_GRACE_MS = 5_000L
+        const val POLL_MS = 1_200L
     }
 
     private suspend fun extractViaWebView(
@@ -492,11 +681,15 @@ class XTapes : MainAPI() {
 
         val capturedUrl = suspendCancellableCoroutine { cont ->
             Handler(Looper.getMainLooper()).post {
+                val done = AtomicBoolean(false)
                 val webView = WebView(context).apply {
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
                     settings.mediaPlaybackRequiresUserGesture = false
-                    settings.userAgentString = browserHeaders.getValue("User-Agent")
+                    // No user agent override: Cloudflare binds its clearance to this agent.
+                    runCatching { webViewUserAgent = settings.userAgentString }
+                    runCatching { CookieManager.getInstance().setAcceptCookie(true) }
+                    runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(this, true) }
                 }
                 webView.webViewClient = object : WebViewClient() {
                     override fun shouldInterceptRequest(
@@ -523,7 +716,7 @@ class XTapes : MainAPI() {
                             lowerUrl.contains("outbrain") ||
                             lowerUrl.contains("taboola")
                         val accept = !isAdNetwork
-                        if (cont.isActive && isStream && accept) {
+                        if (isStream && accept && done.compareAndSet(false, true)) {
                             cont.resume(url)
                             view.post { view.destroy() }
                         }
@@ -542,9 +735,9 @@ class XTapes : MainAPI() {
                 }
                 webView.loadUrl(pageUrl)
                 Handler(Looper.getMainLooper()).postDelayed({
-                    if (cont.isActive) {
-                        cont.resume(null)
-                        webView.destroy()
+                    if (done.compareAndSet(false, true)) {
+                        if (cont.isActive) cont.resume(null)
+                        runCatching { webView.destroy() }
                     }
                 }, 25_000)
             }
@@ -560,7 +753,7 @@ class XTapes : MainAPI() {
                 this.referer = pageUrl
                 this.quality = Qualities.Unknown.value
                 this.headers = mapOf(
-                    "User-Agent" to browserHeaders.getValue("User-Agent"),
+                    "User-Agent" to (webViewUserAgent ?: browserHeaders.getValue("User-Agent")),
                     "Referer" to pageUrl
                 )
             }
