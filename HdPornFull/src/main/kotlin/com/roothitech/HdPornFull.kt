@@ -1,13 +1,5 @@
 package com.roothitech
 
-import android.annotation.SuppressLint
-import android.content.Context
-import android.os.Handler
-import android.os.Looper
-import android.webkit.CookieManager
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import com.lagradost.api.Log
 import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.HomePageResponse
@@ -22,6 +14,7 @@ import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.fixUrl
 import com.lagradost.cloudstream3.mainPageOf
+import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
@@ -32,18 +25,14 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
-import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URI
 import java.net.URLEncoder
-import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.coroutines.resume
 
 class HdPornFull : MainAPI() {
     override var mainUrl = "https://www.hdpornfull.com"
@@ -55,14 +44,33 @@ class HdPornFull : MainAPI() {
 
     /**
      * The site answers every non-browser client with HTTP 403 and the header
-     * `cf-mitigated: challenge` (Cloudflare managed challenge). Browser-like headers
-     * are not enough, so the pages are fetched inside a real WebView (see [fetchViaWebView]).
+     * `cf-mitigated: challenge` (Cloudflare managed challenge). Cloudstream's own
+     * [CloudflareKiller] solves it with the app's WebView and then reuses the
+     * `cf_clearance` cookie and the WebView user agent for this host.
      */
-    private val browserHeaders = mapOf(
-        "User-Agent" to "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+    private val cfKiller by lazy { CloudflareKiller() }
+
+    /**
+     * The home page asks for many sections at the same time. Older Cloudstream builds
+     * deadlock when [cfKiller] runs in parallel, so only one request passes the killer
+     * at a time. The first one solves the challenge; the rest reuse its cookie.
+     */
+    private val cfMutex = Mutex()
+
+    /** No User-Agent: the killer sets the WebView agent itself. */
+    private val pageHeaders = mapOf(
         "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-        "Accept-Language" to "en-US,en;q=0.9",
-        "Upgrade-Insecure-Requests" to "1"
+        "Accept-Language" to "en-US,en;q=0.9"
+    )
+
+    /** LuluStream is not behind this challenge, so it gets a normal browser agent. */
+    private val desktopUserAgent =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    private val playerHeaders = mapOf(
+        "User-Agent" to desktopUserAgent,
+        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language" to "en-US,en;q=0.9"
     )
 
     // Category archives: /<slug>/?filter=latest, paged by /<slug>/page/N/?filter=latest
@@ -190,10 +198,7 @@ class HdPornFull : MainAPI() {
 
         return newMovieLoadResponse(title, pageUrl, TvType.NSFW, "$pageUrl|${poster.orEmpty()}") {
             this.posterUrl = poster
-            this.posterHeaders = mapOf(
-                "User-Agent" to browserHeaders.getValue("User-Agent"),
-                "Referer" to "$mainUrl/"
-            )
+            this.posterHeaders = mapOf("Referer" to "$mainUrl/")
             this.plot = description
             this.tags = tags
             this.duration = duration
@@ -229,7 +234,8 @@ class HdPornFull : MainAPI() {
         if (playerUrl != null) {
             Log.d(name, "Player embed: $playerUrl")
             try {
-                val embed = app.get(playerUrl, referer = pageUrl, headers = browserHeaders, allowRedirects = true)
+                // No killer here: the player hosts have no Cloudflare challenge.
+                val embed = app.get(playerUrl, referer = pageUrl, headers = playerHeaders, allowRedirects = true)
                 val embedFinalUrl = embed.url
                 val streams = HdPornFullExtractor.extractStreams(embed.text)
                 streams.forEach { streamUrl ->
@@ -243,7 +249,7 @@ class HdPornFull : MainAPI() {
                             this.referer = embedFinalUrl
                             this.quality = Qualities.Unknown.value
                             this.headers = mapOf(
-                                "User-Agent" to browserHeaders.getValue("User-Agent"),
+                                "User-Agent" to desktopUserAgent,
                                 "Referer" to embedFinalUrl,
                                 "Origin" to originOf(embedFinalUrl)
                             )
@@ -337,80 +343,54 @@ class HdPornFull : MainAPI() {
 
     // ---------------------------------------------------------------- fetching
 
-    /** Cookies and user agent from the WebView that passed the challenge. */
-    @Volatile private var cachedCookie: String? = null
-    @Volatile private var webViewUserAgent: String? = null
-    @Volatile private var webViewBlockedUntil = 0L
-    @Volatile private var webViewFailures = 0
-
-    /** At most a few WebViews at the same time; every other request fails fast. */
-    private val webViewSlots = Semaphore(3)
-
     /**
-     * Plain HTTP first with a short timeout. On a Cloudflare challenge the page is
-     * loaded in a WebView and its HTML is parsed. Returns null quickly on failure,
-     * so one slow section can never block the home screen.
+     * Fetches a site page through [cfKiller] and returns its HTML.
+     * Returns null fast (never near 120 s) when the request fails or stays challenged.
      */
     private suspend fun fetchHtml(url: String): String? {
-        directFetch(url)?.let { return it }
-
-        val rendered = renderBlockedPage(url)
-        if (rendered != null && !isChallengeHtml(rendered)) {
-            // Keep the cleared session for the next plain HTTP requests.
-            currentCookie()?.let { cachedCookie = it }
-            return rendered
-        }
-        if (rendered != null) Log.e(name, "WebView returned a challenge page for $url")
-
-        // Retry plain HTTP now that the cookie and user agent come from the WebView.
-        return directFetch(url)
-    }
-
-    private suspend fun directFetch(url: String): String? {
-        val headers = directHeaders()
-        return try {
-            val response = withTimeoutOrNull(DIRECT_TIMEOUT_MS) {
-                app.get(url, headers = headers, allowRedirects = true)
+        val response = try {
+            // The whole step has a hard limit, so a stuck challenge can never hang a section.
+            withTimeoutOrNull(PAGE_TIMEOUT_MS) {
+                cfMutex.withLock {
+                    val started = System.currentTimeMillis()
+                    val res = app.get(
+                        url,
+                        headers = pageHeaders,
+                        interceptor = cfKiller,
+                        timeout = PAGE_TIMEOUT_MS
+                    )
+                    Log.d(
+                        name,
+                        "GET $url -> ${res.code} (${res.text.length} chars, ${System.currentTimeMillis() - started} ms)"
+                    )
+                    res
+                }
             }
-            if (response == null) {
-                Log.e(name, "HTTP timeout for $url (${DIRECT_TIMEOUT_MS} ms)")
-                return null
-            }
-            val body = response.text
-            val blocked = response.code == 403 || isChallengeHtml(body)
-            Log.d(
-                name,
-                "HTTP $url -> ${response.code} (${body.length} chars, challenge=$blocked, cookie=${!cachedCookie.isNullOrBlank()})"
-            )
-            if (blocked) null else body
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(name, "HTTP request failed for $url: ${e.message}")
+            Log.e(name, "Request failed for $url: ${e.message}")
             null
         }
-    }
 
-    /**
-     * Cloudflare ties its clearance to the user agent and the IP. Send the WebView's own
-     * user agent together with its cookies, so the plain requests look like that browser.
-     */
-    private fun directHeaders(): Map<String, String> {
-        val ua = webViewUserAgent
-        val base = if (ua.isNullOrBlank()) browserHeaders else browserHeaders + ("User-Agent" to ua)
-        val cookie = cachedCookie
-        return if (cookie.isNullOrBlank()) base else base + ("Cookie" to cookie)
-    }
-
-    private fun currentCookie(): String? = runCatching {
-        CookieManager.getInstance().getCookie(mainUrl)
-    }.getOrNull()?.takeIf { it.isNotBlank() }
-
-    private suspend fun fetchDocument(url: String): Document? {
-        val html = fetchHtml(url) ?: run {
-            Log.e(name, "No HTML for $url (Cloudflare challenge not passed)")
+        if (response == null) {
+            Log.e(name, "Timeout or failure for $url (${PAGE_TIMEOUT_MS} ms)")
             return null
         }
+        val body = response.text
+        if (response.code != 200) {
+            Log.e(name, "HTTP ${response.code} for $url")
+            return null
+        }
+        if (isChallengeHtml(body)) {
+            Log.e(name, "Cloudflare challenge still present for $url")
+            return null
+        }
+        return body
+    }
+
+    private suspend fun fetchDocument(url: String): Document? {
+        val html = fetchHtml(url) ?: return null
         val document = Jsoup.parse(html, url)
         Log.d(name, "Parsed $url: ${document.select("article.loop-video").size} cards, title='${document.title()}'")
         return document
@@ -426,175 +406,8 @@ class HdPornFull : MainAPI() {
             head.contains("attention required")
     }
 
-    // ------------------------------------------------------------ WebView render
-
-    private fun appContext(): Context? = runCatching {
-        Class.forName("android.app.ActivityThread")
-            .getMethod("currentApplication")
-            .invoke(null) as? Context
-    }.getOrNull()
-
-    /**
-     * Loads [url] itself in a WebView (no fetch() inside the page, no user agent override)
-     * and returns the rendered HTML. Hard limit [RENDER_TIMEOUT_MS], then null.
-     */
-    private suspend fun renderBlockedPage(url: String): String? {
-        if (System.currentTimeMillis() < webViewBlockedUntil) {
-            Log.e(name, "WebView skipped after recent failures: $url")
-            return null
-        }
-        val context = appContext() ?: run {
-            Log.e(name, "WebView: no application context")
-            return null
-        }
-        val acquired = withTimeoutOrNull(SLOT_WAIT_MS) {
-            webViewSlots.acquire()
-            true
-        } ?: false
-        if (!acquired) {
-            Log.e(name, "WebView busy, giving up fast on $url")
-            return null
-        }
-        return try {
-            val html = renderWithWebView(context, url, READY_JS, RENDER_TIMEOUT_MS)
-            if (html == null) {
-                webViewFailures += 1
-                // Two failures in a row: do not pay the timeout for every section.
-                if (webViewFailures >= 2) {
-                    webViewBlockedUntil = System.currentTimeMillis() + BLOCK_AFTER_FAILURE_MS
-                    Log.e(name, "WebView disabled for ${BLOCK_AFTER_FAILURE_MS / 1000}s after failures")
-                }
-            } else {
-                webViewFailures = 0
-            }
-            html
-        } finally {
-            webViewSlots.release()
-        }
-    }
-
-    @SuppressLint("SetJavaScriptEnabled")
-    private suspend fun renderWithWebView(
-        context: Context,
-        url: String,
-        readyJs: String,
-        timeoutMs: Long
-    ): String? = withTimeoutOrNull(timeoutMs + 3000L) {
-        suspendCancellableCoroutine { cont ->
-            Handler(Looper.getMainLooper()).post {
-                val done = AtomicBoolean(false)
-                var viewRef: WebView? = null
-                var destroyed = false
-
-                fun destroyView() {
-                    if (destroyed) return
-                    destroyed = true
-                    val view = viewRef
-                    viewRef = null
-                    if (view != null) {
-                        runCatching { view.stopLoading() }
-                        runCatching { view.destroy() }
-                    }
-                }
-
-                // Only one path may resume: the HTML callback, the timeout or a cancel.
-                fun finish(html: String?) {
-                    if (!done.compareAndSet(false, true)) return
-                    destroyView()
-                    if (cont.isActive) cont.resume(html)
-                }
-
-                val view = try {
-                    WebView(context.applicationContext)
-                } catch (e: Exception) {
-                    Log.e(name, "WebView could not be created: ${e.message}")
-                    finish(null)
-                    return@post
-                }
-                viewRef = view
-                view.settings.javaScriptEnabled = true
-                view.settings.domStorageEnabled = true
-                view.settings.loadsImagesAutomatically = false
-                view.settings.blockNetworkImage = true
-                view.settings.cacheMode = WebSettings.LOAD_DEFAULT
-                // No user agent override: Cloudflare binds its clearance to this agent.
-                runCatching { webViewUserAgent = view.settings.userAgentString }
-                runCatching { CookieManager.getInstance().setAcceptCookie(true) }
-                runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(view, true) }
-
-                val start = System.currentTimeMillis()
-                lateinit var poll: Runnable
-
-                poll = Runnable {
-                    if (done.get() || !cont.isActive) return@Runnable
-                    view.evaluateJavascript(readyJs) { state ->
-                        if (done.get() || !cont.isActive) return@evaluateJavascript
-                        val elapsed = System.currentTimeMillis() - start
-                        val ready = state?.contains("ready") == true
-                        val empty = state?.contains("empty") == true && elapsed >= EMPTY_GRACE_MS
-                        if (ready || empty || elapsed >= timeoutMs) {
-                            view.evaluateJavascript("document.documentElement.outerHTML") { raw ->
-                                val html = decodeJsString(raw)
-                                Log.d(
-                                    name,
-                                    "WebView $url -> ${html?.length ?: 0} chars after ${System.currentTimeMillis() - start} ms (ready=$ready)"
-                                )
-                                finish(html)
-                            }
-                        } else {
-                            view.postDelayed(poll, POLL_MS)
-                        }
-                    }
-                }
-
-                view.webViewClient = object : WebViewClient() {
-                    override fun onPageFinished(view: WebView, finishedUrl: String?) {
-                        if (done.get()) return
-                        view.postDelayed(poll, 1000L)
-                    }
-                }
-
-                view.loadUrl(url)
-                view.postDelayed(poll, 1500L)
-                view.postDelayed({ finish(null) }, timeoutMs + 1000L)
-
-                cont.invokeOnCancellation {
-                    Handler(Looper.getMainLooper()).post {
-                        done.set(true)
-                        runCatching { view.removeCallbacks(poll) }
-                        destroyView()
-                    }
-                }
-            }
-        }
-    }
-
-    private fun decodeJsString(raw: String?): String? {
-        val value = raw?.trim() ?: return null
-        if (value.isEmpty() || value == "null" || value == "\"\"") return null
-        return runCatching {
-            JSONObject("{\"v\":$value}").optString("v").takeIf { it.isNotEmpty() }
-        }.getOrNull()
-    }
-
     private companion object {
-        const val DIRECT_TIMEOUT_MS = 9_000L
-        const val RENDER_TIMEOUT_MS = 16_000L
-        const val SLOT_WAIT_MS = 3_000L
-        const val BLOCK_AFTER_FAILURE_MS = 45_000L
-        const val EMPTY_GRACE_MS = 5_000L
-        const val POLL_MS = 1_200L
-
-        /**
-         * 'ready' = real site markup is present, 'empty' = page is complete but has no cards,
-         * 'wait' = challenge or still loading.
-         */
-        const val READY_JS = """(function(){var t=(document.title||'').toLowerCase();
-if(t.indexOf('just a moment')>=0||t.indexOf('attention required')>=0||t.indexOf('verifying')>=0)return 'wait';
-if(document.querySelector('article.loop-video')||document.querySelector('div.video-player')||document.querySelector('div.responsive-player')||document.querySelector('h1.entry-title'))return 'ready';
-var b=document.body?(document.body.innerText||'').toLowerCase():'';
-if(b.indexOf('verify you are human')>=0||b.indexOf('checking your browser')>=0)return 'wait';
-if(document.readyState==='complete'&&b.length>200)return 'empty';
-return 'wait';})()"""
+        /** Long enough to solve the challenge, short enough to keep the home page quick. */
+        const val PAGE_TIMEOUT_MS = 45_000L
     }
 }
