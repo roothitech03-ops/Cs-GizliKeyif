@@ -89,9 +89,12 @@ class HdPornFull : MainAPI() {
         )
     }
 
-    /** One card with the network results on it, so the user can screenshot the cause. */
+    /** One card with the final WebView result on it, short enough to read on the phone. */
     private fun debugRow(sectionName: String, url: String): HomePageResponse {
-        val card = newMovieSearchResponse("DEBUG: " + debugSummary().takeLast(120), "$url|", TvType.NSFW)
+        val line = lastWebViewLine.ifBlank { debugSummary() }
+        // A short line goes on the screen as it is; a long one keeps the DEBUG prefix.
+        val text = if (line.length <= 90) line else "DEBUG: " + line.takeLast(120)
+        val card = newMovieSearchResponse(text.ifBlank { "DEBUG: no result" }, "$url|", TvType.NSFW)
         return newHomePageResponse(
             list = HomePageList(name = sectionName, list = listOf(card), isHorizontalImages = true),
             hasNext = false
@@ -570,6 +573,7 @@ class HdPornFull : MainAPI() {
         if (solvedOnce && System.currentTimeMillis() < webViewBlockedUntil) {
             Log.e(name, "WebView skipped after recent failures: $url")
             dbg("wv=backoff")
+            lastWebViewLine = "backoff (recent failures)"
             return null
         }
         val activity = topActivity()
@@ -577,6 +581,7 @@ class HdPornFull : MainAPI() {
         if (context == null) {
             Log.e(name, "WebView: no application context available")
             dbg("ctx=no")
+            lastWebViewLine = "ctx=no (no activity)"
             return null
         }
         dbg("ctx=${if (activity != null) "act" else "app"}")
@@ -640,9 +645,8 @@ class HdPornFull : MainAPI() {
                 view.settings.loadsImagesAutomatically = true
                 view.settings.blockNetworkImage = false
                 view.settings.cacheMode = WebSettings.LOAD_DEFAULT
-                // Mobile Chrome agent without "; wv)": it matches the Android engine and it is
-                // not the flagged default agent.
-                runCatching { view.settings.userAgentString = WEBVIEW_UA }
+                // No user agent is set: the native one has the matching client hints,
+                // and Cloudflare compares those with the agent string.
                 runCatching { CookieManager.getInstance().setAcceptCookie(true) }
                 runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(view, true) }
 
@@ -666,7 +670,26 @@ class HdPornFull : MainAPI() {
                 }
 
                 val start = System.currentTimeMillis()
+                var madeVisible = false
                 lateinit var poll: Runnable
+
+                // The user can tap a Turnstile checkbox only on a visible page.
+                fun showView() {
+                    if (madeVisible) return
+                    madeVisible = true
+                    val parent = view.parent as? ViewGroup ?: return
+                    runCatching {
+                        val height = (view.resources.displayMetrics.heightPixels * 0.7f).toInt()
+                        val params = view.layoutParams ?: ViewGroup.LayoutParams(1, 1)
+                        params.width = ViewGroup.LayoutParams.MATCH_PARENT
+                        params.height = height
+                        parent.updateViewLayout(view, params)
+                        view.alpha = 1f
+                        view.bringToFront()
+                        dbg("visible")
+                        Log.d(name, "WebView made visible for the challenge: $url")
+                    }
+                }
 
                 poll = Runnable {
                     if (done.get() || !cont.isActive) return@Runnable
@@ -674,6 +697,7 @@ class HdPornFull : MainAPI() {
                         if (done.get() || !cont.isActive) return@evaluateJavascript
                         val elapsed = System.currentTimeMillis() - start
                         val ready = state?.contains("ready") == true
+                        if (!ready && elapsed >= VISIBLE_AFTER_MS) showView()
                         if (ready || elapsed >= RENDER_TIMEOUT_MS) {
                             view.evaluateJavascript(
                                 "(function(){return JSON.stringify({t:document.title||'',h:document.documentElement.outerHTML});})()"
@@ -690,13 +714,15 @@ class HdPornFull : MainAPI() {
                                         "title='$title', challenge=$challenge, ready=$ready"
                                 )
                                 if (!challenge) {
-                                    sessionUserAgent = runCatching { view.settings.userAgentString }.getOrNull()
-                                        ?: WEBVIEW_UA
+                                    // Save the native agent only after a good load: it goes
+                                    // with the cookie in every later plain request.
+                                    sessionUserAgent = runCatching { view.settings.userAgentString }
+                                        .getOrNull()?.takeIf { it.isNotBlank() }
                                 }
-                                dbg(
-                                    "wv=${html?.length ?: 0}ch t='${title.take(30)}' " +
-                                        "chal=$challenge ms=$usedMs rdy=$ready"
-                                )
+                                val line = "t='${title.take(16)}' ch=${html?.length ?: 0} " +
+                                    "chal=$challenge ms=$usedMs rdy=$ready"
+                                lastWebViewLine = line
+                                dbg(line)
                                 finish(html)
                             }
                         } else {
@@ -756,16 +782,15 @@ class HdPornFull : MainAPI() {
         const val MOBILE_PLAYER_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
-        /** Mobile Chrome agent for the WebView: the same engine, and no "; wv)" token. */
-        const val WEBVIEW_UA =
-            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-
         /** Only this section gets the DEBUG card when it has no cards. */
         const val FIRST_SECTION = "Latest Videos"
 
         const val DIRECT_TIMEOUT_MS = 9_000L
-        const val RENDER_TIMEOUT_MS = 45_000L
-        const val SOLVE_WAIT_MS = 60_000L
+        /** Total WebView wait: a Turnstile tap can take a while. */
+        const val RENDER_TIMEOUT_MS = 90_000L
+        const val SOLVE_WAIT_MS = 100_000L
+        /** After this, the WebView becomes visible so the user can tap the checkbox. */
+        const val VISIBLE_AFTER_MS = 20_000L
         const val WEBVIEW_RETRY_MS = 3_000L
         const val BLOCK_AFTER_FAILURE_MS = 45_000L
         const val POLL_MS = 1_200L
@@ -781,8 +806,11 @@ class HdPornFull : MainAPI() {
         @Volatile private var webViewFailures = 0
         @Volatile private var solvedOnce = false
 
-        /** Last network results, shown on the home screen as the DEBUG card. */
+        /** Last network results, kept in the log. */
         @Volatile private var debugLog: List<String> = emptyList()
+
+        /** The final WebView line only: this is the DEBUG card text. */
+        @Volatile private var lastWebViewLine: String = ""
 
         private fun debugSummary(): String = debugLog.joinToString(" | ")
 
