@@ -32,8 +32,9 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Request
 import org.json.JSONObject
@@ -55,19 +56,14 @@ class HdPornFull : MainAPI() {
 
     // Category archives: /<slug>/?filter=latest, paged by /<slug>/page/N/?filter=latest
     // (verified: 25 cards on /?filter=latest, 40 on category pages).
+    // Five sections only: Cloudstream asks all sections at the same time and every new
+    // section means more challenge requests.
     override val mainPage = mainPageOf(
         "$mainUrl/?filter=latest" to "Latest Videos",
         "$mainUrl/0day/?filter=latest" to "0Day",
         "$mainUrl/amateur/?filter=latest" to "Amateur",
-        "$mainUrl/anal/?filter=latest" to "Anal",
-        "$mainUrl/big-tits/?filter=latest" to "Big Tits",
-        "$mainUrl/blowjob/?filter=latest" to "Blowjob",
-        "$mainUrl/full-movie/?filter=latest" to "Full Movie",
         "$mainUrl/milf/?filter=latest" to "MILF",
-        "$mainUrl/hd-porn/?filter=latest" to "HD Porn",
-        "$mainUrl/asian/?filter=latest" to "Asian",
-        "$mainUrl/interracial/?filter=latest" to "Interracial",
-        "$mainUrl/threesome/?filter=latest" to "Threesome"
+        "$mainUrl/hd-porn/?filter=latest" to "HD Porn"
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
@@ -354,21 +350,77 @@ class HdPornFull : MainAPI() {
     private data class HtmlResult(val html: String, val finalUrl: String)
 
     /**
-     * Plain HTTP first. On a challenge the page is loaded in a real WebView (Chrome TLS and
-     * JS), then plain HTTP is tried again with the cookies the WebView got.
+     * Plain HTTP first. On a challenge one WebView solve runs at a time; every other request
+     * waits for it, then reuses the cookie and user agent it saved.
      */
     private suspend fun fetchHtml(url: String): String? {
         directFetch(url)?.let { return it.html }
 
-        val rendered = renderBlockedPage(url, READY_JS)
-        if (rendered != null && !isChallengeHtml(rendered)) {
-            sessionCookie = cookieFor(url)
-            Log.d(name, "WebView solved $url (${rendered.length} chars)")
-            return rendered
+        val acquired = withTimeoutOrNull(SOLVE_WAIT_MS) {
+            solveMutex.lock()
+            true
+        } ?: false
+        if (!acquired) {
+            Log.e(name, "WebView solve still busy after ${SOLVE_WAIT_MS / 1000}s for $url")
+            return retryPlainFetch(url)
         }
-        if (rendered != null) Log.e(name, "WebView still returned a challenge for $url")
+        return try {
+            solve(url)
+        } finally {
+            solveMutex.unlock()
+        }
+    }
 
-        return directFetch(url)?.html
+    /** Runs with [solveMutex] held: max two WebView loads, three seconds apart. */
+    private suspend fun solve(url: String): String? {
+        // Another request may have solved the challenge while this one waited for the lock.
+        directFetch(url)?.let { return it.html }
+
+        for (load in 1..MAX_WEBVIEW_LOADS) {
+            val rendered = renderBlockedPage(url, READY_JS)
+            if (rendered != null && !isChallengeHtml(rendered)) {
+                sessionCookie = cookieFor(url)
+                solvedOnce = true
+                webViewFailures = 0
+                Log.d(name, "WebView solved $url (${rendered.length} chars)")
+                return retryPlainFetch(url) ?: rendered
+            }
+            if (load < MAX_WEBVIEW_LOADS) {
+                Log.d(name, "WebView load $load gave a challenge for $url, retrying in ${WEBVIEW_RETRY_MS / 1000}s")
+                delay(WEBVIEW_RETRY_MS)
+            }
+        }
+        return retryPlainFetch(url)
+    }
+
+    /**
+     * Second plain request right after the WebView: it sends every cookie the WebView has for
+     * both host forms and the exact WebView user agent.
+     */
+    private suspend fun retryPlainFetch(url: String): String? = try {
+        val cookie = cookieFor(url)
+        val ua = sessionUserAgent
+        if (cookie.isNullOrBlank() && ua.isNullOrBlank()) {
+            Log.d(name, "Plain retry skipped for $url: no cookie and no user agent yet")
+            null
+        } else {
+            val headers = browserHeaders.toMutableMap()
+            if (!ua.isNullOrBlank()) headers["User-Agent"] = ua
+            if (!cookie.isNullOrBlank()) headers["Cookie"] = cookie
+            val response = withTimeoutOrNull(DIRECT_TIMEOUT_MS) {
+                app.get(url, headers = headers, allowRedirects = true, timeout = DIRECT_TIMEOUT_MS)
+            }
+            val body = response?.text
+            val ok = response != null && response.code in 200..299 &&
+                !body.isNullOrBlank() && !isChallengeHtml(body.orEmpty())
+            Log.d(name, "Plain retry $url -> ${response?.code ?: -1} (${body?.length ?: 0} chars, ok=$ok)")
+            if (ok) body else null
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.e(name, "Plain retry failed for $url: ${e.message}")
+        null
     }
 
     private suspend fun fetchDocument(url: String): Document? {
@@ -401,9 +453,20 @@ class HdPornFull : MainAPI() {
         null
     }
 
-    private fun cookieFor(url: String): String? = runCatching {
-        CookieManager.getInstance().getCookie(url)
-    }.getOrNull()?.takeIf { it.isNotBlank() } ?: sessionCookie
+    /** Every cookie the WebView holds, for both host forms. */
+    private fun cookieFor(url: String): String? {
+        val bases = listOf("$mainUrl/", "https://hdpornfull.com/")
+        val merged = bases
+            .mapNotNull { base -> runCatching { CookieManager.getInstance().getCookie(base) }.getOrNull() }
+            .filter { it.isNotBlank() }
+            .flatMap { it.split(";") }
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .joinToString("; ")
+            .takeIf { it.isNotBlank() }
+        return merged ?: sessionCookie
+    }
 
     /** Cloudflare ties the clearance to the user agent, so later requests reuse the WebView's. */
     private fun directHeaders(url: String): Map<String, String> {
@@ -419,7 +482,11 @@ class HdPornFull : MainAPI() {
             head.contains("cf-mitigated") ||
             head.contains("challenge-platform") ||
             head.contains("cf_chl_opt") ||
+            head.contains("cf-chl") ||
+            head.contains("turnstile") ||
             head.contains("verify you are human") ||
+            head.contains("checking your browser") ||
+            head.contains("performing security verification") ||
             head.contains("attention required")
     }
 
@@ -431,9 +498,10 @@ class HdPornFull : MainAPI() {
 
     /**
      * Loads [url] in a WebView and returns the rendered HTML. Hard limit [RENDER_TIMEOUT_MS].
+     * The backoff only starts after one solve has worked, so the first challenge is always tried.
      */
     private suspend fun renderBlockedPage(url: String, readyJs: String): String? {
-        if (System.currentTimeMillis() < webViewBlockedUntil) {
+        if (solvedOnce && System.currentTimeMillis() < webViewBlockedUntil) {
             Log.e(name, "WebView skipped after recent failures: $url")
             return null
         }
@@ -441,38 +509,26 @@ class HdPornFull : MainAPI() {
             Log.e(name, "WebView: no application context available")
             return null
         }
-        val acquired = withTimeoutOrNull(SLOT_WAIT_MS) {
-            webViewSlots.acquire()
-            true
-        } ?: false
-        if (!acquired) {
-            Log.e(name, "WebView busy, giving up fast on $url")
-            return null
-        }
-        return try {
-            val html = renderWithWebView(context, url, readyJs, RENDER_TIMEOUT_MS)
-            if (html == null) {
-                webViewFailures += 1
-                if (webViewFailures >= 2) {
-                    webViewBlockedUntil = System.currentTimeMillis() + BLOCK_AFTER_FAILURE_MS
-                    Log.e(name, "WebView disabled for ${BLOCK_AFTER_FAILURE_MS / 1000}s after failures")
-                }
-            } else {
-                webViewFailures = 0
+        val html = renderWithWebView(context, url, readyJs)
+        if (html.isNullOrBlank() || isChallengeHtml(html)) {
+            webViewFailures += 1
+            if (solvedOnce && webViewFailures >= 2) {
+                webViewBlockedUntil = System.currentTimeMillis() + BLOCK_AFTER_FAILURE_MS
+                Log.e(name, "WebView paused for ${BLOCK_AFTER_FAILURE_MS / 1000}s after failures")
             }
-            html
-        } finally {
-            webViewSlots.release()
+        } else {
+            webViewFailures = 0
+            solvedOnce = true
         }
+        return html
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     private suspend fun renderWithWebView(
         context: Context,
         url: String,
-        readyJs: String,
-        timeoutMs: Long
-    ): String? = withTimeoutOrNull(timeoutMs + 3000L) {
+        readyJs: String
+    ): String? = withTimeoutOrNull(RENDER_TIMEOUT_MS + 3000L) {
         suspendCancellableCoroutine { cont ->
             Handler(Looper.getMainLooper()).post {
                 val done = AtomicBoolean(false)
@@ -506,11 +562,14 @@ class HdPornFull : MainAPI() {
                 viewRef = view
                 view.settings.javaScriptEnabled = true
                 view.settings.domStorageEnabled = true
-                view.settings.loadsImagesAutomatically = false
-                view.settings.blockNetworkImage = true
+                // Images must load: Cloudflare and Turnstile check a normal rendering.
+                view.settings.loadsImagesAutomatically = true
+                view.settings.blockNetworkImage = false
                 view.settings.cacheMode = WebSettings.LOAD_DEFAULT
-                // No user agent override: Cloudflare binds its clearance to this agent.
-                runCatching { sessionUserAgent = view.settings.userAgentString }
+                // The default WebView agent carries "; wv)" and Cloudflare flags it, so send a
+                // clean desktop Chrome agent and keep that exact string for the plain requests.
+                runCatching { view.settings.userAgentString = WEBVIEW_UA }
+                sessionUserAgent = WEBVIEW_UA
                 runCatching { CookieManager.getInstance().setAcceptCookie(true) }
                 runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(view, true) }
 
@@ -523,15 +582,20 @@ class HdPornFull : MainAPI() {
                         if (done.get() || !cont.isActive) return@evaluateJavascript
                         val elapsed = System.currentTimeMillis() - start
                         val ready = state?.contains("ready") == true
-                        val empty = state?.contains("empty") == true && elapsed >= EMPTY_GRACE_MS
-                        if (ready || empty || elapsed >= timeoutMs) {
-                            view.evaluateJavascript("document.documentElement.outerHTML") { raw ->
-                                val html = runCatching {
-                                    JSONObject("{\"v\":$raw}").getString("v")
-                                }.getOrNull()
+                        if (ready || elapsed >= RENDER_TIMEOUT_MS) {
+                            view.evaluateJavascript(
+                                "(function(){return JSON.stringify({t:document.title||'',h:document.documentElement.outerHTML});})()"
+                            ) { raw ->
+                                val inner = runCatching { JSONObject("{\"v\":$raw}").getString("v") }.getOrNull()
+                                val obj = inner?.let { runCatching { JSONObject(it) }.getOrNull() }
+                                val html = obj?.optString("h")?.takeIf { it.isNotEmpty() }
+                                val title = obj?.optString("t").orEmpty()
+                                val challenge = html == null || isChallengeHtml(html)
                                 Log.d(
                                     name,
-                                    "WebView $url -> ${html?.length ?: 0} chars after ${System.currentTimeMillis() - start} ms (ready=$ready)"
+                                    "WebView $url -> ${html?.length ?: 0} chars after " +
+                                        "${System.currentTimeMillis() - start} ms, title='$title', " +
+                                        "challenge=$challenge, ready=$ready"
                                 )
                                 finish(html)
                             }
@@ -554,7 +618,7 @@ class HdPornFull : MainAPI() {
 
                 view.loadUrl(url)
                 view.postDelayed(poll, 1500L)
-                view.postDelayed({ finish(null) }, timeoutMs + 1000L)
+                view.postDelayed({ finish(null) }, RENDER_TIMEOUT_MS + 1000L)
 
                 cont.invokeOnCancellation {
                     Handler(Looper.getMainLooper()).post {
@@ -572,30 +636,36 @@ class HdPornFull : MainAPI() {
         const val MOBILE_PLAYER_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
-        const val DIRECT_TIMEOUT_MS = 9_000L
-        const val RENDER_TIMEOUT_MS = 20_000L
-        const val SLOT_WAIT_MS = 3_000L
-        const val BLOCK_AFTER_FAILURE_MS = 45_000L
-        const val EMPTY_GRACE_MS = 5_000L
-        const val POLL_MS = 1_200L
+        /** Clean desktop Chrome agent for the WebView. No "; wv)" and no mobile token. */
+        const val WEBVIEW_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-        /** At most three WebViews at the same time; every other request fails fast. */
-        private val webViewSlots = Semaphore(3)
+        const val DIRECT_TIMEOUT_MS = 9_000L
+        const val RENDER_TIMEOUT_MS = 45_000L
+        const val SOLVE_WAIT_MS = 60_000L
+        const val WEBVIEW_RETRY_MS = 3_000L
+        const val BLOCK_AFTER_FAILURE_MS = 45_000L
+        const val POLL_MS = 1_200L
+        const val MAX_WEBVIEW_LOADS = 2
+
+        /** One challenge solve at a time. The others wait here and reuse the cookie. */
+        private val solveMutex = Mutex()
 
         /** Session shared by every provider instance, so it survives a new instance. */
         @Volatile private var sessionCookie: String? = null
         @Volatile private var sessionUserAgent: String? = null
         @Volatile private var webViewBlockedUntil = 0L
         @Volatile private var webViewFailures = 0
+        @Volatile private var solvedOnce = false
 
-        /** Wait until the challenge is gone and the real content is in the DOM. */
+        /** Wait until the real content is in the DOM. A challenge page always means 'wait'. */
         val READY_JS = """(function(){var t=(document.title||'').toLowerCase();
-if(t.indexOf('just a moment')>=0||t.indexOf('attention required')>=0||t.indexOf('verifying')>=0)return 'wait';
-if(document.querySelector('div.video-player')||document.querySelector('iframe[src]'))return 'ready';
-if(document.querySelector('article.loop-video')||document.querySelector('h1.entry-title'))return 'ready';
 var b=document.body?(document.body.innerText||'').toLowerCase():'';
-if(b.indexOf('verify you are human')>=0||b.indexOf('checking your browser')>=0)return 'wait';
-if(document.readyState==='complete'&&b.length>200)return 'empty';
+if(document.querySelector('article.loop-video'))return 'ready';
+if(document.querySelector('h1.entry-title')&&document.querySelector('div.video-player'))return 'ready';
+if(t.indexOf('just a moment')>=0||t.indexOf('attention required')>=0||t.indexOf('verify you are human')>=0)return 'wait';
+if(b.indexOf('performing security verification')>=0||b.indexOf('checking your browser')>=0||b.indexOf('verify you are human')>=0)return 'wait';
+if(document.querySelector('#challenge-form')||document.querySelector('.cf-chl-widget')||document.querySelector('iframe[src*=turnstile]'))return 'wait';
 return 'wait';})()"""
     }
 }
