@@ -1,10 +1,15 @@
 package com.roothitech
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -68,16 +73,28 @@ class HdPornFull : MainAPI() {
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val url = pagedUrl(request.data, page)
+        dbg("main ${request.name} p$page")
         val document = fetchDocument(url)
         if (document == null) {
             Log.e(name, "getMainPage: no HTML for $url")
+            if (request.name == FIRST_SECTION) return debugRow(request.name, url)
             return emptySection(request.name)
         }
         val home = document.select("article.loop-video").mapNotNull { it.toSearchResult() }
         Log.d(name, "getMainPage ${request.name} page $page: ${home.size} cards from $url")
+        if (home.isEmpty() && request.name == FIRST_SECTION) return debugRow(request.name, url)
         return newHomePageResponse(
             list = HomePageList(name = request.name, list = home, isHorizontalImages = true),
             hasNext = hasNextPage(document, page)
+        )
+    }
+
+    /** One card with the network results on it, so the user can screenshot the cause. */
+    private fun debugRow(sectionName: String, url: String): HomePageResponse {
+        val card = newMovieSearchResponse("DEBUG: " + debugSummary().takeLast(120), "$url|", TvType.NSFW)
+        return newHomePageResponse(
+            list = HomePageList(name = sectionName, list = listOf(card), isHorizontalImages = true),
+            hasNext = false
         )
     }
 
@@ -354,6 +371,7 @@ class HdPornFull : MainAPI() {
      * waits for it, then reuses the cookie and user agent it saved.
      */
     private suspend fun fetchHtml(url: String): String? {
+        dbg("fetch")
         directFetch(url)?.let { return it.html }
 
         val acquired = withTimeoutOrNull(SOLVE_WAIT_MS) {
@@ -362,6 +380,7 @@ class HdPornFull : MainAPI() {
         } ?: false
         if (!acquired) {
             Log.e(name, "WebView solve still busy after ${SOLVE_WAIT_MS / 1000}s for $url")
+            dbg("mutex=busy")
             return retryPlainFetch(url)
         }
         return try {
@@ -383,6 +402,7 @@ class HdPornFull : MainAPI() {
                 solvedOnce = true
                 webViewFailures = 0
                 Log.d(name, "WebView solved $url (${rendered.length} chars)")
+                dbg("solved")
                 return retryPlainFetch(url) ?: rendered
             }
             if (load < MAX_WEBVIEW_LOADS) {
@@ -402,6 +422,7 @@ class HdPornFull : MainAPI() {
         val ua = sessionUserAgent
         if (cookie.isNullOrBlank() && ua.isNullOrBlank()) {
             Log.d(name, "Plain retry skipped for $url: no cookie and no user agent yet")
+            dbg("retry=skip")
             null
         } else {
             val headers = browserHeaders.toMutableMap()
@@ -414,12 +435,14 @@ class HdPornFull : MainAPI() {
             val ok = response != null && response.code in 200..299 &&
                 !body.isNullOrBlank() && !isChallengeHtml(body.orEmpty())
             Log.d(name, "Plain retry $url -> ${response?.code ?: -1} (${body?.length ?: 0} chars, ok=$ok)")
+            dbg("retry=${response?.code ?: -1} ${body?.length ?: 0}ch ok=$ok ck=${cookie?.length ?: 0}")
             if (ok) body else null
         }
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
         Log.e(name, "Plain retry failed for $url: ${e.message}")
+        dbg("retry=err")
         null
     }
 
@@ -427,6 +450,7 @@ class HdPornFull : MainAPI() {
         val html = fetchHtml(url) ?: return null
         val document = Jsoup.parse(html, url)
         Log.d(name, "Parsed $url: ${document.select("article.loop-video").size} cards, title='${document.title()}'")
+        dbg("parsed=${document.select("article.loop-video").size}")
         return document
     }
 
@@ -444,6 +468,7 @@ class HdPornFull : MainAPI() {
                 name,
                 "HTTP $url -> ${response.code} (${body.length} chars, challenge=$blocked, cookie=${!sessionCookie.isNullOrBlank()})"
             )
+            dbg("http=${response.code} ${body.length}ch chal=$blocked ck=${cookieFor(url)?.length ?: 0}")
             if (blocked) null else HtmlResult(body, response.url)
         }
     } catch (e: CancellationException) {
@@ -497,19 +522,65 @@ class HdPornFull : MainAPI() {
     }.getOrNull()
 
     /**
+     * The Activity on top, by reflection. A WebView needs it to render like a visible browser.
+     */
+    private fun topActivity(): Activity? {
+        return try {
+            val atClass = Class.forName("android.app.ActivityThread")
+            val thread = atClass.getMethod("currentActivityThread").invoke(null) ?: return null
+            val direct = try {
+                atClass.getMethod("getTopActivity").invoke(thread) as? Activity
+            } catch (_: Exception) {
+                null
+            }
+            if (direct != null) return direct
+
+            val field = try {
+                atClass.getDeclaredField("mActivities")
+            } catch (_: Exception) {
+                null
+            } ?: return null
+            field.isAccessible = true
+            val activities = field.get(thread) as? Map<*, *> ?: return null
+            for (record in activities.values) {
+                if (record == null) continue
+                val activity = try {
+                    val recordClass = record.javaClass
+                    val paused = recordClass.getDeclaredField("paused").apply { isAccessible = true }
+                        .getBoolean(record)
+                    if (paused) null
+                    else recordClass.getDeclaredField("activity").apply { isAccessible = true }
+                        .get(record) as? Activity
+                } catch (_: Exception) {
+                    null
+                }
+                if (activity != null) return activity
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
      * Loads [url] in a WebView and returns the rendered HTML. Hard limit [RENDER_TIMEOUT_MS].
      * The backoff only starts after one solve has worked, so the first challenge is always tried.
      */
     private suspend fun renderBlockedPage(url: String, readyJs: String): String? {
         if (solvedOnce && System.currentTimeMillis() < webViewBlockedUntil) {
             Log.e(name, "WebView skipped after recent failures: $url")
+            dbg("wv=backoff")
             return null
         }
-        val context = appContext() ?: run {
+        val activity = topActivity()
+        val context = activity ?: appContext()
+        if (context == null) {
             Log.e(name, "WebView: no application context available")
+            dbg("ctx=no")
             return null
         }
-        val html = renderWithWebView(context, url, readyJs)
+        dbg("ctx=${if (activity != null) "act" else "app"}")
+        val html = renderWithWebView(context, activity, url, readyJs)
         if (html.isNullOrBlank() || isChallengeHtml(html)) {
             webViewFailures += 1
             if (solvedOnce && webViewFailures >= 2) {
@@ -526,6 +597,7 @@ class HdPornFull : MainAPI() {
     @SuppressLint("SetJavaScriptEnabled")
     private suspend fun renderWithWebView(
         context: Context,
+        activity: Activity?,
         url: String,
         readyJs: String
     ): String? = withTimeoutOrNull(RENDER_TIMEOUT_MS + 3000L) {
@@ -542,6 +614,7 @@ class HdPornFull : MainAPI() {
                     viewRef = null
                     if (view != null) {
                         runCatching { view.stopLoading() }
+                        runCatching { (view.parent as? ViewGroup)?.removeView(view) }
                         runCatching { view.destroy() }
                     }
                 }
@@ -553,9 +626,10 @@ class HdPornFull : MainAPI() {
                 }
 
                 val view = try {
-                    WebView(context.applicationContext)
+                    if (activity != null) WebView(activity) else WebView(context.applicationContext)
                 } catch (e: Exception) {
                     Log.e(name, "WebView could not be created: ${e.message}")
+                    dbg("wv=noCreate")
                     finish(null)
                     return@post
                 }
@@ -566,12 +640,30 @@ class HdPornFull : MainAPI() {
                 view.settings.loadsImagesAutomatically = true
                 view.settings.blockNetworkImage = false
                 view.settings.cacheMode = WebSettings.LOAD_DEFAULT
-                // The default WebView agent carries "; wv)" and Cloudflare flags it, so send a
-                // clean desktop Chrome agent and keep that exact string for the plain requests.
+                // Mobile Chrome agent without "; wv)": it matches the Android engine and it is
+                // not the flagged default agent.
                 runCatching { view.settings.userAgentString = WEBVIEW_UA }
-                sessionUserAgent = WEBVIEW_UA
                 runCatching { CookieManager.getInstance().setAcceptCookie(true) }
                 runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(view, true) }
+
+                // Attach to the window, 1x1 and almost invisible, so the page renders normally.
+                if (activity == null) {
+                    dbg("wv=detached")
+                } else {
+                    try {
+                        val parent = (activity.window?.decorView as? ViewGroup)
+                            ?: activity.findViewById<ViewGroup>(android.R.id.content)
+                        if (parent == null) {
+                            dbg("wv=noParent")
+                        } else {
+                            view.alpha = 0.01f
+                            parent.addView(view, ViewGroup.LayoutParams(1, 1))
+                            dbg("wv=attached")
+                        }
+                    } catch (e: Exception) {
+                        dbg("wv=attachErr ${e.javaClass.simpleName}")
+                    }
+                }
 
                 val start = System.currentTimeMillis()
                 lateinit var poll: Runnable
@@ -591,11 +683,19 @@ class HdPornFull : MainAPI() {
                                 val html = obj?.optString("h")?.takeIf { it.isNotEmpty() }
                                 val title = obj?.optString("t").orEmpty()
                                 val challenge = html == null || isChallengeHtml(html)
+                                val usedMs = System.currentTimeMillis() - start
                                 Log.d(
                                     name,
-                                    "WebView $url -> ${html?.length ?: 0} chars after " +
-                                        "${System.currentTimeMillis() - start} ms, title='$title', " +
-                                        "challenge=$challenge, ready=$ready"
+                                    "WebView $url -> ${html?.length ?: 0} chars after $usedMs ms, " +
+                                        "title='$title', challenge=$challenge, ready=$ready"
+                                )
+                                if (!challenge) {
+                                    sessionUserAgent = runCatching { view.settings.userAgentString }.getOrNull()
+                                        ?: WEBVIEW_UA
+                                }
+                                dbg(
+                                    "wv=${html?.length ?: 0}ch t='${title.take(30)}' " +
+                                        "chal=$challenge ms=$usedMs rdy=$ready"
                                 )
                                 finish(html)
                             }
@@ -613,6 +713,26 @@ class HdPornFull : MainAPI() {
                             null
                         )
                         view.postDelayed(poll, 1000L)
+                    }
+
+                    override fun onReceivedError(
+                        view: WebView,
+                        request: WebResourceRequest?,
+                        error: WebResourceError?
+                    ) {
+                        if (request?.isForMainFrame != true) return
+                        val code = runCatching { error?.errorCode ?: 0 }.getOrDefault(0)
+                        val desc = runCatching { error?.description?.toString().orEmpty() }.getOrDefault("")
+                        dbg("wvErr=$code ${desc.take(24)}")
+                    }
+
+                    override fun onReceivedHttpError(
+                        view: WebView,
+                        request: WebResourceRequest?,
+                        errorResponse: WebResourceResponse?
+                    ) {
+                        if (request?.isForMainFrame != true) return
+                        dbg("wvHttp=${errorResponse?.statusCode ?: 0}")
                     }
                 }
 
@@ -636,9 +756,12 @@ class HdPornFull : MainAPI() {
         const val MOBILE_PLAYER_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
-        /** Clean desktop Chrome agent for the WebView. No "; wv)" and no mobile token. */
+        /** Mobile Chrome agent for the WebView: the same engine, and no "; wv)" token. */
         const val WEBVIEW_UA =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+        /** Only this section gets the DEBUG card when it has no cards. */
+        const val FIRST_SECTION = "Latest Videos"
 
         const val DIRECT_TIMEOUT_MS = 9_000L
         const val RENDER_TIMEOUT_MS = 45_000L
@@ -657,6 +780,17 @@ class HdPornFull : MainAPI() {
         @Volatile private var webViewBlockedUntil = 0L
         @Volatile private var webViewFailures = 0
         @Volatile private var solvedOnce = false
+
+        /** Last network results, shown on the home screen as the DEBUG card. */
+        @Volatile private var debugLog: List<String> = emptyList()
+
+        private fun debugSummary(): String = debugLog.joinToString(" | ")
+
+        /** Adds one short line to the debug summary. Keeps the last eight lines. */
+        private fun dbg(text: String) {
+            debugLog = (debugLog + text).takeLast(8)
+            Log.d("HdPornFull", "DEBUG $text")
+        }
 
         /** Wait until the real content is in the DOM. A challenge page always means 'wait'. */
         val READY_JS = """(function(){var t=(document.title||'').toLowerCase();
