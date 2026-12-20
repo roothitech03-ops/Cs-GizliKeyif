@@ -1,5 +1,6 @@
 package com.roothitech
 
+import android.webkit.CookieManager
 import com.lagradost.api.Log
 import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.HomePageResponse
@@ -11,10 +12,12 @@ import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.SearchResponseList
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.fixUrl
 import com.lagradost.cloudstream3.mainPageOf
 import com.lagradost.cloudstream3.network.CloudflareKiller
+import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
@@ -25,9 +28,13 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Request
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -42,34 +49,9 @@ class HdPornFull : MainAPI() {
     override val hasQuickSearch = false
     override val supportedTypes = setOf(TvType.NSFW)
 
-    /**
-     * The site answers every non-browser client with HTTP 403 and the header
-     * `cf-mitigated: challenge` (Cloudflare managed challenge). Cloudstream's own
-     * [CloudflareKiller] solves it with the app's WebView and then reuses the
-     * `cf_clearance` cookie and the WebView user agent for this host.
-     */
-    private val cfKiller by lazy { CloudflareKiller() }
-
-    /**
-     * The home page asks for many sections at the same time. Older Cloudstream builds
-     * deadlock when [cfKiller] runs in parallel, so only one request passes the killer
-     * at a time. The first one solves the challenge; the rest reuse its cookie.
-     */
-    private val cfMutex = Mutex()
-
-    /** No User-Agent: the killer sets the WebView agent itself. */
+    /** No User-Agent: CloudflareKiller sends the WebView agent itself. */
     private val pageHeaders = mapOf(
         "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-        "Accept-Language" to "en-US,en;q=0.9"
-    )
-
-    /** LuluStream is not behind this challenge, so it gets a normal browser agent. */
-    private val desktopUserAgent =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-
-    private val playerHeaders = mapOf(
-        "User-Agent" to desktopUserAgent,
-        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language" to "en-US,en;q=0.9"
     )
 
@@ -232,13 +214,21 @@ class HdPornFull : MainAPI() {
         }
 
         if (playerUrl != null) {
-            Log.d(name, "Player embed: $playerUrl")
-            try {
-                // No killer here: the player hosts have no Cloudflare challenge.
-                val embed = app.get(playerUrl, referer = pageUrl, headers = playerHeaders, allowRedirects = true)
-                val embedFinalUrl = embed.url
-                val streams = HdPornFullExtractor.extractStreams(embed.text)
-                streams.forEach { streamUrl ->
+            Log.d(name, "Player embed: $playerUrl (embed UA=$USER_AGENT)")
+            val embed = fetchEmbed(playerUrl, pageUrl)
+            if (embed == null) {
+                Log.e(name, "Embed page failed: $playerUrl")
+            } else {
+                val (embedUrl, embedHtml) = embed
+                val origin = originOf(embedUrl)
+                Log.d(name, "Embed final URL: $embedUrl")
+                // The signed HLS token belongs to the user agent that opened the embed,
+                // so it must also be the user agent the player uses.
+                val streams = HdPornFullExtractor.extractStreams(embedHtml)
+                for (streamUrl in streams) {
+                    val code = verifyStream(streamUrl, embedUrl, origin)
+                    Log.d(name, "Stream $streamUrl -> HTTP $code")
+                    if (code != 200 && code != 206) continue
                     callback.invoke(
                         newExtractorLink(
                             source = name,
@@ -246,28 +236,24 @@ class HdPornFull : MainAPI() {
                             url = streamUrl,
                             type = if (streamUrl.contains(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
                         ) {
-                            this.referer = embedFinalUrl
+                            this.referer = embedUrl
                             this.quality = Qualities.Unknown.value
                             this.headers = mapOf(
-                                "User-Agent" to desktopUserAgent,
-                                "Referer" to embedFinalUrl,
-                                "Origin" to originOf(embedFinalUrl)
+                                "User-Agent" to USER_AGENT,
+                                "Referer" to embedUrl,
+                                "Origin" to origin
                             )
                         }
                     )
                     found = true
                 }
                 if (!found) {
-                    // Fallback: let the registered extractors try the embed host.
+                    Log.e(name, "No verified stream for $embedUrl, trying the extractors")
                     loadExtractor(playerUrl, pageUrl, subtitleCallback, { link ->
                         found = true
                         callback.invoke(link)
                     })
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(name, "LuluStream extraction failed: ${e.message}")
             }
         } else {
             Log.e(name, "No LuluStream iframe found on $pageUrl")
@@ -296,6 +282,54 @@ class HdPornFull : MainAPI() {
 
         return found
     }
+
+    /**
+     * Opens the embed page with a plain OkHttp call, so the exact [USER_AGENT] string is
+     * sent on the whole redirect chain. Returns the final URL and the HTML.
+     */
+    private suspend fun fetchEmbed(url: String, referer: String): Pair<String, String>? =
+        withContext(Dispatchers.IO) {
+            try {
+                val request = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", USER_AGENT)
+                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                    .header("Accept-Language", "en-US,en;q=0.9")
+                    .header("Referer", referer)
+                    .build()
+                app.baseClient.newCall(request).execute().use { response ->
+                    val finalUrl = response.request.url.toString()
+                    val body = response.body?.string()
+                    Log.d(name, "Embed $url -> HTTP ${response.code}, final $finalUrl")
+                    if (body.isNullOrBlank()) null else finalUrl to body
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(name, "Embed request failed for $url: ${e.message}")
+                null
+            }
+        }
+
+    /** GET with the same headers the player will send. 301/302 here means a wrong token. */
+    private suspend fun verifyStream(streamUrl: String, referer: String, origin: String): Int =
+        withContext(Dispatchers.IO) {
+            try {
+                val request = Request.Builder()
+                    .url(streamUrl)
+                    .header("User-Agent", USER_AGENT)
+                    .header("Referer", referer)
+                    .header("Origin", origin)
+                    .header("Accept", "*/*")
+                    .build()
+                app.baseClient.newCall(request).execute().use { it.code }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(name, "Stream check failed: ${e.message}")
+                -1
+            }
+        }
 
     private fun originOf(url: String): String = try {
         URI(url).let { "${it.scheme}://${it.rawAuthority}" }
@@ -344,24 +378,56 @@ class HdPornFull : MainAPI() {
     // ---------------------------------------------------------------- fetching
 
     /**
-     * Fetches a site page through [cfKiller] and returns its HTML.
-     * Returns null fast (never near 120 s) when the request fails or stays challenged.
+     * Fast path: plain HTTP with the cookies and the user agent of the browser session
+     * that already passed the challenge. Returns null when the session is gone.
      */
-    private suspend fun fetchHtml(url: String): String? {
+    private suspend fun plainFetch(url: String): String? {
+        val ua = sessionUserAgent ?: return null
+        val cookie = sessionCookie ?: return null
+        val headers = pageHeaders + mapOf("User-Agent" to ua, "Cookie" to cookie)
+        return try {
+            val response = withTimeoutOrNull(PLAIN_TIMEOUT_MS) {
+                app.get(url, headers = headers, timeout = PLAIN_TIMEOUT_MS)
+            }
+            if (response == null) {
+                Log.e(name, "Plain GET timeout for $url")
+                return null
+            }
+            val body = response.text
+            if (response.code == 200 && !isChallengeHtml(body)) {
+                Log.d(name, "Plain GET $url -> 200 (${body.length} chars)")
+                body
+            } else {
+                Log.d(name, "Plain GET $url -> ${response.code}, session is stale")
+                sessionCookie = null
+                null
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(name, "Plain GET failed for $url: ${e.message}")
+            sessionCookie = null
+            null
+        }
+    }
+
+    /**
+     * One request through CloudflareKiller. Returns the HTML and stores the session.
+     */
+    private suspend fun killerFetch(url: String, limitMs: Long): String? {
         val response = try {
-            // The whole step has a hard limit, so a stuck challenge can never hang a section.
-            withTimeoutOrNull(PAGE_TIMEOUT_MS) {
+            withTimeoutOrNull(limitMs) {
                 cfMutex.withLock {
                     val started = System.currentTimeMillis()
                     val res = app.get(
                         url,
                         headers = pageHeaders,
                         interceptor = cfKiller,
-                        timeout = PAGE_TIMEOUT_MS
+                        timeout = limitMs
                     )
                     Log.d(
                         name,
-                        "GET $url -> ${res.code} (${res.text.length} chars, ${System.currentTimeMillis() - started} ms)"
+                        "Killer GET $url -> ${res.code} (${res.text.length} chars, ${System.currentTimeMillis() - started} ms)"
                     )
                     res
                 }
@@ -369,24 +435,43 @@ class HdPornFull : MainAPI() {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(name, "Request failed for $url: ${e.message}")
+            Log.e(name, "Killer GET failed for $url: ${e.message}")
             null
         }
 
         if (response == null) {
-            Log.e(name, "Timeout or failure for $url (${PAGE_TIMEOUT_MS} ms)")
+            Log.e(name, "Killer GET timeout for $url (${limitMs} ms)")
             return null
         }
         val body = response.text
-        if (response.code != 200) {
-            Log.e(name, "HTTP ${response.code} for $url")
+        if (response.code != 200 || isChallengeHtml(body)) {
+            Log.e(name, "Killer GET $url -> ${response.code}, still challenged")
             return null
         }
-        if (isChallengeHtml(body)) {
-            Log.e(name, "Cloudflare challenge still present for $url")
-            return null
-        }
+        // Keep the browser session so the next pages skip the challenge.
+        // The user agent must be the one the killer's WebView used, never a mixed one.
+        WebViewResolver.webViewUserAgent?.takeIf { it.isNotBlank() }?.let { sessionUserAgent = it }
+        (currentCookie() ?: killerCookie())?.let { sessionCookie = it }
+        challengeSolved = true
+        Log.d(
+            name,
+            "Session saved (ua=${sessionUserAgent?.take(40)}..., cookie=${!sessionCookie.isNullOrBlank()})"
+        )
         return body
+    }
+
+    private suspend fun fetchHtml(url: String): String? {
+        plainFetch(url)?.let { return it }
+
+        var limitMs = if (challengeSolved) LATER_ATTEMPT_MS else FIRST_ATTEMPT_MS
+        for (attempt in 1..MAX_ATTEMPTS) {
+            killerFetch(url, limitMs)?.let { return it }
+            Log.e(name, "Attempt $attempt/$MAX_ATTEMPTS failed for $url")
+            if (attempt < MAX_ATTEMPTS) delay(RETRY_DELAY_MS)
+            limitMs = LATER_ATTEMPT_MS
+        }
+        Log.e(name, "Cloudflare not passed after $MAX_ATTEMPTS tries for $url (silent challenge only, no Turnstile)")
+        return null
     }
 
     private suspend fun fetchDocument(url: String): Document? {
@@ -395,6 +480,15 @@ class HdPornFull : MainAPI() {
         Log.d(name, "Parsed $url: ${document.select("article.loop-video").size} cards, title='${document.title()}'")
         return document
     }
+
+    private fun currentCookie(): String? = runCatching {
+        CookieManager.getInstance().getCookie(mainUrl)
+    }.getOrNull()?.takeIf { it.isNotBlank() }
+
+    /** Backup: the cookies the killer saved for this host. */
+    private fun killerCookie(): String? = runCatching {
+        cfKiller.getCookieHeaders(mainUrl).values("Cookie").joinToString("; ")
+    }.getOrNull()?.takeIf { it.isNotBlank() }
 
     private fun isChallengeHtml(html: String): Boolean {
         val head = html.take(4000).lowercase()
@@ -407,7 +501,23 @@ class HdPornFull : MainAPI() {
     }
 
     private companion object {
-        /** Long enough to solve the challenge, short enough to keep the home page quick. */
-        const val PAGE_TIMEOUT_MS = 45_000L
+        /**
+         * One killer for the whole app run: its init clears all WebView cookies, so a new
+         * instance per provider would throw away the clearance and solve it again.
+         */
+        private val cfKiller by lazy { CloudflareKiller() }
+
+        /** One request passes the killer at a time to avoid the known parallel deadlock. */
+        private val cfMutex = Mutex()
+
+        @Volatile private var challengeSolved = false
+        @Volatile private var sessionCookie: String? = null
+        @Volatile private var sessionUserAgent: String? = null
+
+        const val MAX_ATTEMPTS = 3
+        const val FIRST_ATTEMPT_MS = 40_000L
+        const val LATER_ATTEMPT_MS = 20_000L
+        const val PLAIN_TIMEOUT_MS = 20_000L
+        const val RETRY_DELAY_MS = 2_000L
     }
 }
