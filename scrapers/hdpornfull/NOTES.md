@@ -42,8 +42,16 @@ Files:
    `https://cdn1017.cdn-tnmr.org/hls2/.../master.m3u8?t=...&s=...` (HTTP 200, `application/vnd.apple.mpegurl`).
 4. The URL is time limited, so extract per playback. Referer: embed URL.
 
-## Runtime for the plugin
-- Cloudflare blocks plain OkHttp app.get from this VM and likely from the app too (403 challenge).
-  Plugin: try `app.get` with browser headers; on 403/challenge render the page in a WebView, then parse.
+## Runtime for the plugin (verified 2026-12-20)
+- Every non-browser client gets `HTTP 403` + header `cf-mitigated: challenge` (body "Just a moment...").
+  Tested with curl + mobile Android UA on `/`, `/?filter=latest` and `/wp-json/wp/v2/posts`: all 403.
+  So Cloudstream's OkHttp cannot read the site, with or without a VPN.
+- A real browser with a mobile UA passes in 1-2 seconds and gets a `cf_clearance` cookie
+  (`Domain=.hdpornfull.com`, HttpOnly, Secure, value ~1230 chars). Clearance is bound to
+  IP + user agent, so a WebView must not use a desktop UA.
+- After clearance, `fetch()` inside the page returns full HTML for **all** section URLs
+  (25 cards on `/?filter=latest`, 40 on each category, search and `/page/N/` also fine).
+  The REST API also answers 200 in page context, but HTML has the poster and duration already.
+- Paging marker: `<link rel="next" href=".../page/2/">` in `<head>`.
 - LuluStream itself is NOT behind Cloudflare, so the embed step uses normal HTTP.
 - Cookie/session data was deleted. The scraper's earlier hook script is not kept (scope changed).
