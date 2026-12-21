@@ -22,6 +22,10 @@ object HdPornFullExtractor {
         RegexOption.IGNORE_CASE
     )
 
+    /** True when the page still has the packed eval script that hides the stream URL. */
+    fun hasPackedScript(html: String): Boolean =
+        Jsoup.parse(html).select("script").any { packerSignature.containsMatchIn(it.data().ifBlank { it.html() }) }
+
     /** Returns HLS (and mp4) URLs found in the embed page, m3u8 first and de-duplicated. */
     fun extractStreams(html: String): List<String> {
         val found = LinkedHashSet<String>()

@@ -41,7 +41,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeoutOrNull
-import okhttp3.Request
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
@@ -216,6 +215,11 @@ class HdPornFull : MainAPI() {
         if (document == null) Log.e(name, "loadLinks: no HTML for $pageUrl")
         var found = false
 
+        val anchors = document?.select("a[href]")
+            ?.mapNotNull { fixUrlNull(it.attr("href")) }
+            ?.distinct()
+            .orEmpty()
+
         // Real player: div.video-player > div.responsive-player > iframe (LuluStream).
         // Other iframes on the page are ads (handskeeping, coinzilla, base64 data URLs).
         val playerUrl = document?.let { doc ->
@@ -227,77 +231,68 @@ class HdPornFull : MainAPI() {
             ).mapNotNull { it?.trim()?.takeIf { s -> s.startsWith("http") } }
                 .map { fixUrl(it) }
                 .firstOrNull()
-        }
+        }?.let { luluEmbedUrl(it) }
+        val luluMirror = anchors.firstOrNull { it.contains("lulustream.", true) }?.let { luluEmbedUrl(it) }
+        val luluUrl = playerUrl ?: luluMirror
 
         var diagUrl = pageUrl
-        var reason = "noIframe"
+        var luluReason = "noIframe"
 
-        if (playerUrl != null) {
-            diagUrl = playerUrl
-            Log.d(name, "Player embed: $playerUrl")
-
-            // 1) The embed in the WebView: the same path the home page uses, native agent.
-            var wvPage: EmbedPage? = null
-            var wvError: String? = null
-            try {
-                wvPage = fetchEmbedInWebView(playerUrl)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                wvError = e.javaClass.simpleName
-                Log.e(name, "Embed WebView failed: $wvError ${e.message}")
-            }
-            val wvStreams = streamsFrom(wvPage?.html, wvPage?.hits.orEmpty())
-            if (wvPage != null && wvStreams.isNotEmpty()) {
-                // The link headers must carry the agent that opened the embed: the WebView's.
-                val ua = wvPage.ua.takeIf { it.isNotBlank() } ?: sessionUserAgent ?: MOBILE_PLAYER_UA
-                sessionUserAgent = ua
-                Log.d(name, "Embed via WebView: ${wvPage.finalUrl}, ${wvStreams.size} streams, ua=$ua")
-                emitStreams(wvStreams, wvPage.finalUrl, ua, callback)
+        // 1) LuluStream: WebView first, then a plain fetch with the fixed player agent.
+        if (luluUrl != null) {
+            diagUrl = luluUrl
+            Log.d(name, "LuluStream embed: $luluUrl (${if (playerUrl != null) "iframe" else "mirror link"})")
+            val (ok, reason) = resolveLulu(luluUrl, pageUrl, callback)
+            if (ok) {
                 found = true
+                luluReason = "ok"
             } else {
-                // 2) Plain fetch with the fixed player user agent.
-                var plain: EmbedPage? = null
-                var plainCode = -1
-                var plainError: String? = null
-                try {
-                    val (page, code) = fetchEmbedPlain(playerUrl, pageUrl)
-                    plain = page
-                    plainCode = code
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    plainError = e.javaClass.simpleName
-                    Log.e(name, "Embed request failed: $plainError ${e.message}")
-                }
-                val plainStreams = streamsFrom(plain?.html, emptyList())
-                if (plain != null && plainStreams.isNotEmpty()) {
-                    Log.d(name, "Embed via plain fetch: ${plain.finalUrl}, ${plainStreams.size} streams")
-                    emitStreams(plainStreams, plain.finalUrl, MOBILE_PLAYER_UA, callback)
-                    found = true
-                } else {
-                    val chars = listOfNotNull(wvPage?.html?.length, plain?.html?.length).maxOrNull() ?: 0
-                    reason = when {
-                        plain == null && wvPage == null && (plainError != null || wvError != null) ->
-                            "embedErr:" + (plainError ?: wvError ?: "unknown")
-                        plain == null -> "noEmbed:$plainCode(wv=${wvPage?.html?.length ?: 0}ch)"
-                        else -> "noStream:${chars}ch"
-                    }
-                    Log.e(name, "Embed gave no stream: $reason ($playerUrl)")
-                }
+                luluReason = reason
             }
         } else {
-            Log.e(name, "No LuluStream iframe found on $pageUrl")
+            Log.e(name, "LuluStream: no player iframe and no mirror link on $pageUrl")
         }
 
-        // Extra sources: the page also lists file-host mirrors (StreamTape, DoodStream).
-        if (!found && document != null) {
-            val mirrors = document.select("a[href]").mapNotNull { fixUrlNull(it.attr("href")) }
-                .filter { mirror ->
-                    listOf("streamtape.", "dood.", "doodstream.", "lulustream.").any { mirror.contains(it, true) }
+        // 2) Send (send.now): a video page behind Cloudflare, with a direct MP4 in its DOM.
+        var sendReason: String? = null
+        val sendLink = anchors.firstOrNull { it.contains("send.now/", true) }
+        if (sendLink != null) {
+            Log.d(name, "Send link: $sendLink")
+            val sendPage = fetchSendPage(sendLink)
+            if (sendPage != null) {
+                val media = sendMediaUrls(sendPage.html, sendPage.hits)
+                Log.d(
+                    name,
+                    "Send page: final=${sendPage.finalUrl} chars=${sendPage.html.length} " +
+                        "media=${media.size} hits=${sendPage.hits.size} title='${sendPage.title}'"
+                )
+                if (media.isNotEmpty()) {
+                    val ua = sendPage.ua.takeIf { it.isNotBlank() } ?: sessionUserAgent ?: MOBILE_PLAYER_UA
+                    Log.d(name, "Send via WebView: ${media.size} media, ua=$ua, referer=${sendPage.finalUrl}")
+                    emitStreams(media, sendPage.finalUrl, ua, "$name - Send", callback)
+                    found = true
+                } else {
+                    Log.e(name, "Send: no playable media URL on ${sendPage.finalUrl} (download page or challenge)")
+                    sendReason = "send:noMedia"
                 }
-                .distinct()
+            } else {
+                Log.e(name, "Send: WebView gave no HTML for $sendLink")
+                sendReason = "send:noEmbed"
+            }
+        } else {
+            Log.d(name, "Send: no send.now link on $pageUrl")
+        }
+
+        // 3) Extra sources: the page also lists file-host mirrors (StreamTape, DoodStream).
+        // Always run these: they must stay even when LuluStream or Send works.
+        if (document != null) {
+            val mirrors = anchors.filter { mirror ->
+                listOf("streamtape.", "dood.", "doodstream.", "lulustream.", "send.now")
+                    .any { mirror.contains(it, true) }
+            }
             for (mirror in mirrors) {
+                // LuluStream and Send have their own paths above. RapidGator is skipped.
+                if (mirror.contains("lulustream.", true) || mirror.contains("send.now", true)) continue
                 try {
                     loadExtractor(mirror, pageUrl, subtitleCallback, { link ->
                         found = true
@@ -313,6 +308,7 @@ class HdPornFull : MainAPI() {
 
         // No stream at all: emit one diagnostic link so the reason is visible on screen.
         if (!found) {
+            val reason = listOfNotNull(luluReason, sendReason).joinToString(" ")
             val diagName = "DEBUG: $reason"
             Log.e(name, "loadLinks diagnostic: $diagName -> $diagUrl")
             callback.invoke(
@@ -332,12 +328,93 @@ class HdPornFull : MainAPI() {
         return found
     }
 
-    /** One embed page as opened: the HTML, the URL it ended on, the agent and .m3u8 hits. */
+    /** Resolves a LuluStream embed: WebView first, then a plain fetch with the fixed agent. */
+    private suspend fun resolveLulu(
+        embedUrl: String,
+        pageUrl: String,
+        callback: (ExtractorLink) -> Unit
+    ): Pair<Boolean, String> {
+        // 1) The embed in the WebView: native agent, attached, one solve at a time.
+        var wvPage: EmbedPage? = null
+        var wvError: String? = null
+        try {
+            wvPage = fetchEmbedInWebView(embedUrl)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            wvError = e.javaClass.simpleName
+            Log.e(name, "Lulu WebView failed: $wvError ${e.message}")
+        }
+        val wvStreams = streamsFrom(wvPage?.html, wvPage?.hits.orEmpty())
+        val wvChars = wvPage?.html?.length ?: 0
+        val wvPacked = wvPage?.html?.let { HdPornFullExtractor.hasPackedScript(it) } ?: false
+        if (wvPage == null) {
+            Log.e(name, "Lulu WebView: no HTML for $embedUrl (${wvError ?: "timeout"})")
+        } else {
+            Log.d(
+                name,
+                "Lulu WebView: final=${wvPage.finalUrl} chars=$wvChars packed=$wvPacked " +
+                    "streams=${wvStreams.size} hits=${wvPage.hits.size} title='${wvPage.title}'"
+            )
+        }
+        if (wvPage != null && wvStreams.isNotEmpty()) {
+            // The link headers must carry the agent that opened the embed: the WebView's.
+            val ua = wvPage.ua.takeIf { it.isNotBlank() } ?: sessionUserAgent ?: MOBILE_PLAYER_UA
+            sessionUserAgent = ua
+            Log.d(name, "Lulu via WebView: ${wvStreams.size} streams, ua=$ua, referer=${wvPage.finalUrl}")
+            emitStreams(wvStreams, wvPage.finalUrl, ua, "$name - LuluStream", callback)
+            return true to "ok"
+        }
+
+        // 2) Plain fetch with the fixed player user agent: the token is bound to it.
+        var plain: EmbedPage? = null
+        var plainCode = -1
+        var plainError: String? = null
+        try {
+            val (page, code) = fetchEmbedPlain(embedUrl, pageUrl)
+            plain = page
+            plainCode = code
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            plainError = e.javaClass.simpleName
+            Log.e(name, "Lulu plain fetch failed: $plainError ${e.message}")
+        }
+        val plainStreams = streamsFrom(plain?.html, emptyList())
+        val plainChars = plain?.html?.length ?: 0
+        val plainPacked = plain?.html?.let { HdPornFullExtractor.hasPackedScript(it) } ?: false
+        Log.d(
+            name,
+            "Lulu plain: HTTP $plainCode chars=$plainChars packed=$plainPacked " +
+                "streams=${plainStreams.size} final=${plain?.finalUrl ?: "-"} err=${plainError ?: "-"}"
+        )
+        if (plain != null && plainStreams.isNotEmpty()) {
+            Log.d(name, "Lulu via plain fetch: ${plainStreams.size} streams, ua=$MOBILE_PLAYER_UA, referer=${plain.finalUrl}")
+            emitStreams(plainStreams, plain.finalUrl, MOBILE_PLAYER_UA, "$name - LuluStream", callback)
+            return true to "ok"
+        }
+
+        val reason = when {
+            plain == null && wvPage == null && (plainError != null || wvError != null) ->
+                "embedErr:" + (plainError ?: wvError ?: "unknown")
+            plain == null -> "noEmbed:$plainCode(wv=${wvChars}ch)"
+            plainChars > 0 && !plainPacked -> "noPacked:${plainChars}ch"
+            plainChars > 0 -> "noStream:${plainChars}ch"
+            wvChars > 0 && !wvPacked -> "noPacked:${wvChars}ch"
+            wvChars > 0 -> "noStream:${wvChars}ch"
+            else -> "noStream:0ch"
+        }
+        Log.e(name, "LuluStream gave no stream: $reason ($embedUrl)")
+        return false to reason
+    }
+
+    /** One page as opened in the WebView: HTML, final URL, agent, media hits and title. */
     private data class EmbedPage(
         val html: String,
         val finalUrl: String,
         val ua: String,
-        val hits: List<String> = emptyList()
+        val hits: List<String> = emptyList(),
+        val title: String = ""
     )
 
     /** Stream candidates: unpacked from the HTML plus every .m3u8 URL the WebView asked for. */
@@ -355,14 +432,15 @@ class HdPornFull : MainAPI() {
         streams: List<String>,
         embedUrl: String,
         ua: String,
+        linkName: String,
         callback: (ExtractorLink) -> Unit
     ) {
         for (streamUrl in streams) {
-            Log.d(name, "Emitting stream $streamUrl (ua=$ua, referer=$embedUrl)")
+            Log.d(name, "Emitting stream $streamUrl (name=$linkName, ua=$ua, referer=$embedUrl)")
             callback.invoke(
                 newExtractorLink(
                     source = name,
-                    name = "$name - LuluStream",
+                    name = linkName,
                     url = streamUrl,
                     type = if (streamUrl.contains(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
                 ) {
@@ -379,166 +457,367 @@ class HdPornFull : MainAPI() {
     }
 
     /**
-     * Opens the embed page in the WebView path the home page uses: native user agent,
-     * attached to the Activity, images on, one solve at a time. Waits for onPageFinished
-     * plus three seconds, then returns the HTML and every .m3u8 URL the page requested.
+     * Opens the LuluStream embed in the WebView (native user agent, attached to the
+     * Activity, one solve at a time). Waits for onPageFinished plus a short settle time,
+     * then returns the HTML, the final URL, the WebView agent and every media hit.
      */
     private suspend fun fetchEmbedInWebView(url: String): EmbedPage? {
-        val acquired = withTimeoutOrNull(SOLVE_WAIT_MS) {
+        val acquired = withTimeoutOrNull(WEBVIEW_LOCK_WAIT_MS) {
             solveMutex.lock()
             true
         } ?: false
         if (!acquired) {
-            Log.e(name, "Embed WebView: solve mutex busy for $url")
+            Log.e(name, "Lulu WebView: solve mutex busy for $url")
             return null
         }
         return try {
             val activity = topActivity()
             val context = activity ?: appContext()
             if (context == null) {
-                Log.e(name, "Embed WebView: no context available")
+                Log.e(name, "Lulu WebView: no context available")
                 null
             } else {
-                embedWithWebView(context, activity, url)
+                openPageInWebView(
+                    context = context,
+                    activity = activity,
+                    url = url,
+                    timeoutMs = EMBED_WEBVIEW_TIMEOUT_MS,
+                    visibleAfterMs = EMBED_WEBVIEW_TIMEOUT_MS,
+                    settleMs = EMBED_JS_DELAY_MS,
+                    allowedHosts = LULU_HOSTS,
+                    logLabel = "Lulu"
+                )
             }
         } finally {
             solveMutex.unlock()
         }
     }
 
+    /**
+     * Opens a send.now file link in the WebView. The page is behind a Cloudflare
+     * challenge; after the challenge passes the HTML holds the direct video URL.
+     */
+    private suspend fun fetchSendPage(url: String): EmbedPage? {
+        val acquired = withTimeoutOrNull(WEBVIEW_LOCK_WAIT_MS) {
+            solveMutex.lock()
+            true
+        } ?: false
+        if (!acquired) {
+            Log.e(name, "Send WebView: solve mutex busy for $url")
+            return null
+        }
+        return try {
+            val activity = topActivity()
+            val context = activity ?: appContext()
+            if (context == null) {
+                Log.e(name, "Send WebView: no context available")
+                null
+            } else {
+                openPageInWebView(
+                    context = context,
+                    activity = activity,
+                    url = url,
+                    timeoutMs = SEND_WEBVIEW_TIMEOUT_MS,
+                    visibleAfterMs = SEND_VISIBLE_AFTER_MS,
+                    settleMs = SEND_JS_DELAY_MS,
+                    allowedHosts = SEND_HOSTS,
+                    logLabel = "Send"
+                )
+            }
+        } finally {
+            solveMutex.unlock()
+        }
+    }
+
+    /**
+     * Loads [url] in a WebView with the native user agent, attached 1x1 and nearly
+     * invisible. Polls the page until it is not a Cloudflare challenge, records every
+     * media request, and shows the view after [visibleAfterMs] so the user can tap a
+     * Turnstile checkbox. Hard limit [timeoutMs].
+     */
     @SuppressLint("SetJavaScriptEnabled")
-    private suspend fun embedWithWebView(context: Context, activity: Activity?, url: String): EmbedPage? =
-        withTimeoutOrNull(EMBED_WEBVIEW_TIMEOUT_MS + 3000L) {
-            suspendCancellableCoroutine { cont ->
-                Handler(Looper.getMainLooper()).post {
-                    val done = AtomicBoolean(false)
-                    var viewRef: WebView? = null
-                    var destroyed = false
-                    val hits = java.util.Collections.synchronizedList(mutableListOf<String>())
+    private suspend fun openPageInWebView(
+        context: Context,
+        activity: Activity?,
+        url: String,
+        timeoutMs: Long,
+        visibleAfterMs: Long,
+        settleMs: Long,
+        allowedHosts: List<String>,
+        logLabel: String
+    ): EmbedPage? = withTimeoutOrNull(timeoutMs + 3000L) {
+        suspendCancellableCoroutine { cont ->
+            Handler(Looper.getMainLooper()).post {
+                val main = Handler(Looper.getMainLooper())
+                val done = AtomicBoolean(false)
+                var viewRef: WebView? = null
+                var destroyed = false
+                var poll: Runnable? = null
+                val hits = java.util.Collections.synchronizedList(mutableListOf<String>())
+                val start = System.currentTimeMillis()
+                var madeVisible = false
 
-                    fun destroyView() {
-                        if (destroyed) return
-                        destroyed = true
-                        val view = viewRef
-                        viewRef = null
-                        if (view != null) {
-                            runCatching { view.stopLoading() }
-                            runCatching { (view.parent as? ViewGroup)?.removeView(view) }
-                            runCatching { view.destroy() }
+                fun destroyView() {
+                    if (destroyed) return
+                    destroyed = true
+                    poll?.let { main.removeCallbacks(it) }
+                    val view = viewRef
+                    viewRef = null
+                    if (view != null) {
+                        runCatching { view.stopLoading() }
+                        runCatching { (view.parent as? ViewGroup)?.removeView(view) }
+                        runCatching { view.destroy() }
+                    }
+                }
+
+                fun finish(page: EmbedPage?) {
+                    if (!done.compareAndSet(false, true)) return
+                    destroyView()
+                    if (cont.isActive) cont.resume(page)
+                }
+
+                val view = try {
+                    if (activity != null) WebView(activity) else WebView(context.applicationContext)
+                } catch (e: Exception) {
+                    Log.e(name, "$logLabel WebView could not be created: ${e.message}")
+                    finish(null)
+                    return@post
+                }
+                viewRef = view
+                view.settings.javaScriptEnabled = true
+                view.settings.domStorageEnabled = true
+                view.settings.loadsImagesAutomatically = true
+                view.settings.blockNetworkImage = false
+                view.settings.cacheMode = WebSettings.LOAD_DEFAULT
+                // No userAgentString line: the native agent has the matching hints.
+                runCatching { CookieManager.getInstance().setAcceptCookie(true) }
+                runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(view, true) }
+
+                if (activity != null) {
+                    try {
+                        val parent = (activity.window?.decorView as? ViewGroup)
+                            ?: activity.findViewById<ViewGroup>(android.R.id.content)
+                        if (parent != null) {
+                            view.alpha = 0.01f
+                            parent.addView(view, ViewGroup.LayoutParams(1, 1))
+                            Log.d(name, "$logLabel WebView attached")
+                        } else {
+                            Log.e(name, "$logLabel WebView: no parent view")
                         }
-                    }
-
-                    fun finish(page: EmbedPage?) {
-                        if (!done.compareAndSet(false, true)) return
-                        destroyView()
-                        if (cont.isActive) cont.resume(page)
-                    }
-
-                    val view = try {
-                        if (activity != null) WebView(activity) else WebView(context.applicationContext)
                     } catch (e: Exception) {
-                        Log.e(name, "Embed WebView could not be created: ${e.message}")
-                        finish(null)
-                        return@post
+                        Log.e(name, "$logLabel WebView attach failed: ${e.message}")
                     }
-                    viewRef = view
-                    view.settings.javaScriptEnabled = true
-                    view.settings.domStorageEnabled = true
-                    view.settings.loadsImagesAutomatically = true
-                    view.settings.blockNetworkImage = false
-                    view.settings.cacheMode = WebSettings.LOAD_DEFAULT
-                    // No userAgentString line: the native agent has the matching hints.
-                    runCatching { CookieManager.getInstance().setAcceptCookie(true) }
-                    runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(view, true) }
+                } else {
+                    Log.e(name, "$logLabel WebView: no activity, detached")
+                }
 
-                    if (activity != null) {
-                        try {
-                            val parent = (activity.window?.decorView as? ViewGroup)
-                                ?: activity.findViewById<ViewGroup>(android.R.id.content)
-                            if (parent != null) {
-                                view.alpha = 0.01f
-                                parent.addView(view, ViewGroup.LayoutParams(1, 1))
-                            }
-                        } catch (e: Exception) {
-                            Log.e(name, "Embed WebView attach failed: ${e.message}")
-                        }
+                fun showView() {
+                    if (madeVisible) return
+                    madeVisible = true
+                    val parent = view.parent as? ViewGroup ?: return
+                    runCatching {
+                        val height = (view.resources.displayMetrics.heightPixels * 0.7f).toInt()
+                        val params = view.layoutParams ?: ViewGroup.LayoutParams(1, 1)
+                        params.width = ViewGroup.LayoutParams.MATCH_PARENT
+                        params.height = height
+                        parent.updateViewLayout(view, params)
+                        view.alpha = 1f
+                        view.bringToFront()
+                        Log.d(name, "$logLabel WebView made visible for the challenge: $url")
                     }
+                }
 
-                    view.webViewClient = object : WebViewClient() {
-                        override fun shouldInterceptRequest(
-                            view: WebView,
-                            request: WebResourceRequest?
-                        ): WebResourceResponse? {
-                            val u = request?.url?.toString()
-                            if (u != null && u.contains(".m3u8", true)) {
-                                if (!hits.contains(u)) {
-                                    hits.add(u)
-                                    Log.d(name, "Embed WebView requested $u")
-                                }
-                            }
-                            return super.shouldInterceptRequest(view, request)
-                        }
-
-                        override fun onPageFinished(view: WebView, pageUrl: String?) {
-                            if (done.get()) return
-                            // Three seconds for the player script to build the stream URL.
-                            view.postDelayed({
-                                if (done.get() || !cont.isActive) return@postDelayed
-                                view.evaluateJavascript(
-                                    "(function(){return JSON.stringify({t:document.title||'',u:location.href||'',h:document.documentElement.outerHTML});})()"
-                                ) { raw ->
-                                    val inner = runCatching { JSONObject("{\"v\":$raw}").getString("v") }.getOrNull()
-                                    val obj = inner?.let { runCatching { JSONObject(it) }.getOrNull() }
-                                    val html = obj?.optString("h")?.takeIf { it.isNotEmpty() }
-                                    val title = obj?.optString("t").orEmpty()
-                                    val finalUrl = obj?.optString("u")?.takeIf { it.startsWith("http") }
-                                        ?: pageUrl ?: url
-                                    val ua = runCatching { view.settings.userAgentString }.getOrNull().orEmpty()
-                                    Log.d(
-                                        name,
-                                        "Embed WebView $finalUrl -> ${html?.length ?: 0} chars, " +
-                                            "title='$title', m3u8=${hits.size}, ua=$ua"
-                                    )
-                                    finish(html?.let { EmbedPage(it, finalUrl, ua, hits.toList()) })
-                                }
-                            }, EMBED_JS_DELAY_MS)
+                poll = Runnable {
+                    if (done.get() || !cont.isActive) return@Runnable
+                    val elapsed = System.currentTimeMillis() - start
+                    if (elapsed >= visibleAfterMs) showView()
+                    view.evaluateJavascript(PAGE_CHECK_JS) { raw ->
+                        if (done.get() || !cont.isActive) return@evaluateJavascript
+                        val inner = runCatching { JSONObject("{\"v\":$raw}").getString("v") }.getOrNull()
+                        val obj = inner?.let { runCatching { JSONObject(it) }.getOrNull() }
+                        val html = obj?.optString("h")?.takeIf { it.isNotEmpty() }
+                        val pageTitle = obj?.optString("t").orEmpty()
+                        val state = obj?.optString("r").orEmpty()
+                        val finalUrl = obj?.optString("u")?.takeIf { it.startsWith("http") } ?: url
+                        val ua = runCatching { view.settings.userAgentString }.getOrNull().orEmpty()
+                        val challenge = html == null || isChallengeHtml(html)
+                        val usedMs = System.currentTimeMillis() - start
+                        val ready = state == "ready" && !challenge
+                        Log.d(
+                            name,
+                            "$logLabel WebView $finalUrl -> ${html?.length ?: 0} chars after $usedMs ms, " +
+                                "title='$pageTitle', state=$state, challenge=$challenge, " +
+                                "media=${hits.size}, ready=$ready, ua=$ua"
+                        )
+                        if (ready || usedMs >= timeoutMs) {
+                            finish(html?.let { EmbedPage(it, finalUrl, ua, hits.toList(), pageTitle) })
+                        } else {
+                            poll?.let { main.postDelayed(it, POLL_MS) }
                         }
                     }
+                }
 
-                    view.loadUrl(url)
-                    view.postDelayed({ finish(null) }, EMBED_WEBVIEW_TIMEOUT_MS)
-
-                    cont.invokeOnCancellation {
-                        Handler(Looper.getMainLooper()).post {
-                            done.set(true)
-                            destroyView()
+                view.webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(
+                        view: WebView,
+                        request: WebResourceRequest?
+                    ): WebResourceResponse? {
+                        val u = request?.url?.toString()
+                        if (u != null && isInterestingMedia(u) && !hits.contains(u)) {
+                            hits.add(u)
+                            Log.d(name, "$logLabel WebView requested $u")
                         }
+                        return super.shouldInterceptRequest(view, request)
+                    }
+
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView,
+                        request: WebResourceRequest?
+                    ): Boolean {
+                        val u = request?.url?.toString() ?: return false
+                        if (isAllowedHost(u, allowedHosts)) return false
+                        Log.d(name, "$logLabel WebView blocked navigation to $u")
+                        return true
+                    }
+
+                    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+                    override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                        if (url == null) return false
+                        if (isAllowedHost(url, allowedHosts)) return false
+                        Log.d(name, "$logLabel WebView blocked navigation to $url")
+                        return true
+                    }
+
+                    override fun onPageFinished(view: WebView, pageUrl: String?) {
+                        if (done.get()) return
+                        Log.d(name, "$logLabel WebView finished $pageUrl, wait $settleMs ms")
+                        main.removeCallbacks(poll)
+                        main.postDelayed(poll, settleMs)
+                    }
+
+                    override fun onReceivedError(
+                        view: WebView,
+                        request: WebResourceRequest?,
+                        error: WebResourceError?
+                    ) {
+                        if (request?.isForMainFrame != true) return
+                        Log.e(name, "$logLabel WebView error ${error?.errorCode}: ${error?.description} for $url")
+                    }
+
+                    override fun onReceivedHttpError(
+                        view: WebView,
+                        request: WebResourceRequest?,
+                        errorResponse: WebResourceResponse?
+                    ) {
+                        if (request?.isForMainFrame != true) return
+                        Log.e(name, "$logLabel WebView HTTP ${errorResponse?.statusCode} for ${request.url}")
+                    }
+                }
+
+                view.loadUrl(url)
+                main.postDelayed(poll, settleMs + 1500L)
+                main.postDelayed({ finish(null) }, timeoutMs)
+
+                cont.invokeOnCancellation {
+                    main.post {
+                        done.set(true)
+                        destroyView()
                     }
                 }
             }
         }
+    }
 
     /**
-     * Opens the embed page with a plain OkHttp call that sends one fixed user agent on the
-     * whole redirect chain. Returns the last EmbedPage (or null when the body is empty) and
+     * Opens the LuluStream embed with a plain HTTP call that sends one fixed user agent on
+     * the whole redirect chain. Returns the page (or null for a challenge/empty body) and
      * the HTTP code.
      */
     private suspend fun fetchEmbedPlain(url: String, referer: String): Pair<EmbedPage?, Int> {
-        val request = Request.Builder()
-            .url(url)
-            .header("User-Agent", MOBILE_PLAYER_UA)
-            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-            .header("Accept-Language", "en-US,en;q=0.9")
-            .header("Referer", referer)
-            .build()
-        app.baseClient.newCall(request).execute().use { response ->
-            val finalUrl = response.request.url.toString()
-            val body = response.body.string()
-            val code = response.code
-            Log.d(name, "Embed $url -> HTTP $code, final $finalUrl (${body.length} chars)")
-            val page = if (body.isNullOrBlank()) null else EmbedPage(body, finalUrl, MOBILE_PLAYER_UA)
-            return page to code
+        val response = withTimeoutOrNull(EMBED_PLAIN_TIMEOUT_MS) {
+            app.get(
+                url,
+                headers = mapOf(
+                    "User-Agent" to MOBILE_PLAYER_UA,
+                    "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language" to "en-US,en;q=0.9",
+                    "Referer" to referer
+                ),
+                allowRedirects = true,
+                timeout = EMBED_PLAIN_TIMEOUT_MS
+            )
         }
+        if (response == null) {
+            Log.e(name, "Lulu plain: timeout for $url")
+            return null to -1
+        }
+        val finalUrl = response.url
+        val body = response.text
+        val code = response.code
+        val challenge = body.isNullOrBlank() || isChallengeHtml(body)
+        Log.d(
+            name,
+            "Lulu plain $url -> HTTP $code, final $finalUrl (${body.length} chars, challenge=$challenge)"
+        )
+        val page = if (code in 200..299 && !challenge) {
+            EmbedPage(body, finalUrl, MOBILE_PLAYER_UA)
+        } else {
+            null
+        }
+        return page to code
+    }
+
+    /** Direct media URLs from the Send page DOM and from the requests the WebView made. */
+    private fun sendMediaUrls(html: String?, hits: List<String>): List<String> {
+        val out = LinkedHashSet<String>()
+        for (hit in hits) if (isPlayableMedia(hit)) out.add(hit)
+        if (!html.isNullOrBlank()) {
+            val doc = Jsoup.parse(html)
+            for (el in doc.select("video[src], video source[src], source[src]")) {
+                val src = el.attr("src").trim()
+                if (src.startsWith("http") && isPlayableMedia(src)) out.add(src)
+            }
+            MEDIA_URL_REGEX.findAll(html).forEach { match ->
+                val u = match.value.replace("\\/", "/").replace("&amp;", "&").trim()
+                if (u.startsWith("http") && isPlayableMedia(u)) out.add(u)
+            }
+        }
+        return out.toList()
+    }
+
+    /** A URL that plays as video, not a poster or a script. */
+    private fun isPlayableMedia(url: String): Boolean {
+        val u = url.lowercase()
+        if (!u.startsWith("http")) return false
+        if (IMAGE_OR_TEXT_REGEX.containsMatchIn(u)) return false
+        return u.contains(".m3u8") || u.contains(".mp4") || u.contains(".mkv") ||
+            u.contains("datatransfer.to/") || u.contains("sendcdn.com/")
+    }
+
+    /** A request worth recording while a WebView page loads. */
+    private fun isInterestingMedia(url: String): Boolean {
+        val u = url.lowercase()
+        if (u.contains(".m3u8")) return true
+        if (u.contains(".mp4") || u.contains(".mkv")) return true
+        if (u.contains("datatransfer.to/") || u.contains("sendcdn.com/")) {
+            return !IMAGE_OR_TEXT_REGEX.containsMatchIn(u)
+        }
+        return false
+    }
+
+    private fun isAllowedHost(url: String, allowedHosts: List<String>): Boolean {
+        val host = runCatching { URI(url).host?.lowercase() }.getOrNull() ?: return false
+        return allowedHosts.any { host == it || host.endsWith(".$it") }
+    }
+
+    /** Canonical LuluStream embed URL from an iframe or a mirror link. */
+    private fun luluEmbedUrl(url: String): String? {
+        val clean = fixUrlNull(url) ?: return null
+        val id = HdPornFullExtractor.embedId(clean)
+            ?: Regex("""lulustream\.com/([A-Za-z0-9]+)""", RegexOption.IGNORE_CASE)
+                .find(clean)?.groupValues?.get(1)
+            ?: return clean.takeIf { it.contains("lulustream.", true) }
+        return "https://lulustream.com/e/$id"
     }
 
     private fun cleanTitle(raw: String): String = raw
@@ -1015,9 +1294,36 @@ class HdPornFull : MainAPI() {
         const val BLOCK_AFTER_FAILURE_MS = 45_000L
         const val POLL_MS = 1_200L
         const val MAX_WEBVIEW_LOADS = 2
+
+        /** Wait for the shared WebView lock before giving up on an embed. */
+        const val WEBVIEW_LOCK_WAIT_MS = 30_000L
         /** Wait after onPageFinished before the embed HTML is read. */
-        const val EMBED_JS_DELAY_MS = 3_000L
-        const val EMBED_WEBVIEW_TIMEOUT_MS = 25_000L
+        const val EMBED_JS_DELAY_MS = 2_500L
+        const val EMBED_WEBVIEW_TIMEOUT_MS = 12_000L
+        const val EMBED_PLAIN_TIMEOUT_MS = 12_000L
+        /** Send: the Cloudflare challenge can need a tap on the visible checkbox. */
+        const val SEND_JS_DELAY_MS = 2_000L
+        const val SEND_WEBVIEW_TIMEOUT_MS = 35_000L
+        const val SEND_VISIBLE_AFTER_MS = 12_000L
+
+        /** Hosts the embed WebView may navigate to; anything else is an ad. */
+        val LULU_HOSTS = listOf(
+            "lulustream.com", "lplaygo.com", "luplaylu.com", "luluvid.com", "luluvdo.com", "lulupvp.com",
+            "cloudflare.com"
+        )
+        val SEND_HOSTS = listOf("send.now", "datatransfer.to", "sendcdn.com", "cloudflare.com")
+
+        /** One page read: JSON with ready/wait, title, URL and HTML. */
+        val PAGE_CHECK_JS = """(function(){
+var html=document.documentElement?document.documentElement.outerHTML:'';
+var t=document.title||'';
+var low=html.slice(0,4000).toLowerCase();
+var wait=(t.toLowerCase().indexOf('just a moment')>=0||t.toLowerCase().indexOf('attention required')>=0||low.indexOf('challenge-platform')>=0||low.indexOf('cf_chl_opt')>=0||low.indexOf('cf-chl')>=0||low.indexOf('turnstile')>=0);
+if(!html||html.length<200)wait=true;
+return JSON.stringify({r:wait?'wait':'ready',t:t,u:location.href||'',h:html});})()"""
+
+        val MEDIA_URL_REGEX = Regex("""https?://[^\s"'<>\\]+""", RegexOption.IGNORE_CASE)
+        val IMAGE_OR_TEXT_REGEX = Regex("""\.(?:jpe?g|png|gif|webp|svg|vtt|srt|css|js)(?:\?|$)""", RegexOption.IGNORE_CASE)
 
         /** One challenge solve at a time. The others wait here and reuse the cookie. */
         private val solveMutex = Mutex()
