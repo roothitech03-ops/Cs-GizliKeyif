@@ -34,12 +34,15 @@ import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.newSearchResponseList
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
-import com.lagradost.cloudstream3.utils.M3u8Helper
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeoutOrNull
@@ -215,7 +218,7 @@ class HdPornFull : MainAPI() {
         val pageUrl = fixUrl(data.substringBefore("|"))
         val document = fetchDocument(pageUrl)
         if (document == null) Log.e(name, "loadLinks: no HTML for $pageUrl")
-        var found = false
+        val found = AtomicBoolean(false)
 
         val anchors = document?.select("a[href]")
             ?.mapNotNull { fixUrlNull(it.attr("href")) }
@@ -236,96 +239,70 @@ class HdPornFull : MainAPI() {
         }?.let { luluEmbedUrl(it) }
         val luluMirror = anchors.firstOrNull { it.contains("lulustream.", true) }?.let { luluEmbedUrl(it) }
         val luluUrl = playerUrl ?: luluMirror
+        val sendLink = anchors.firstOrNull { it.contains("send.now/", true) }
 
         var diagUrl = pageUrl
         var luluReason = "noIframe"
-
-        // 1) LuluStream: plain fetch with the default agent (the token is bound to it).
-        if (luluUrl != null) {
-            diagUrl = luluUrl
-            Log.d(name, "LuluStream embed: $luluUrl (${if (playerUrl != null) "iframe" else "mirror link"})")
-            val (ok, reason) = resolveLulu(luluUrl, pageUrl, callback)
-            if (ok) {
-                found = true
-                luluReason = "ok"
-            } else {
-                luluReason = reason
-            }
-        } else {
-            Log.e(name, "LuluStream: no player iframe and no mirror link on $pageUrl")
-        }
-
-        // 2) Send (send.now): a video page behind Cloudflare, with a direct MP4 in its DOM.
         var sendReason: String? = null
-        val sendLink = anchors.firstOrNull { it.contains("send.now/", true) }
-        if (sendLink != null) {
-            Log.d(name, "Send link: $sendLink")
-            val sendPage = fetchSendPage(sendLink)
-            if (sendPage != null) {
-                val media = sendMediaUrls(sendPage.html, sendPage.hits)
-                Log.d(
-                    name,
-                    "Send page: final=${sendPage.finalUrl} chars=${sendPage.html.length} " +
-                        "media=${media.size} hits=${sendPage.hits.size} title='${sendPage.title}'"
-                )
-                if (media.isNotEmpty()) {
-                    val referer = sendPage.finalUrl
-                    val verified = mutableListOf<String>()
-                    var lastFail = "send:notPlayable"
-                    for (candidate in media) {
-                        val probe = probeMedia(candidate, referer, isVideo = !candidate.contains(".m3u8", true))
-                        if (probe.ok) {
-                            verified.add(candidate)
-                        } else {
-                            lastFail = "send:${probe.reason}"
-                            Log.e(name, "Send: skip unplayable media $candidate (${probe.reason})")
+
+        coroutineScope {
+            // 3) Extra sources: the page also lists file-host mirrors (StreamTape, DoodStream).
+            // They do not need the WebView lock, so they start together with LuluStream
+            // and show up first. LuluStream and Send have their own paths; RapidGator is skipped.
+            if (document != null) {
+                launch {
+                    val mirrors = anchors.filter { mirror ->
+                        listOf("streamtape.", "dood.", "doodstream.", "lulustream.", "send.now")
+                            .any { mirror.contains(it, true) }
+                    }
+                    for (mirror in mirrors) {
+                        if (mirror.contains("lulustream.", true) || mirror.contains("send.now", true)) continue
+                        try {
+                            loadExtractor(mirror, pageUrl, subtitleCallback, { link ->
+                                found.set(true)
+                                callback.invoke(link)
+                            })
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.e(name, "Mirror extractor failed: ${e.message}")
                         }
                     }
-                    if (verified.isNotEmpty()) {
-                        Log.d(name, "Send verified: ${verified.size} media, default ua, referer=$referer")
-                        for (verifiedUrl in verified) emitSend(verifiedUrl, referer, callback)
-                        found = true
-                    } else {
-                        Log.e(name, "Send: no playable media URL on $referer")
-                        sendReason = lastFail
-                    }
+                }
+            }
+
+            // 1) LuluStream: plain fetch first, then the WebView fallback. The link is
+            // emitted at once, without a verify GET, so it always shows in the list.
+            if (luluUrl != null) {
+                diagUrl = luluUrl
+                Log.d(name, "LuluStream embed: $luluUrl (${if (playerUrl != null) "iframe" else "mirror link"})")
+                val (ok, reason) = resolveLulu(luluUrl, pageUrl, callback)
+                if (ok) {
+                    found.set(true)
+                    luluReason = "ok"
                 } else {
-                    Log.e(name, "Send: no playable media URL on ${sendPage.finalUrl} (download page or challenge)")
-                    sendReason = "send:noMedia"
+                    luluReason = reason
                 }
             } else {
-                Log.e(name, "Send: WebView gave no HTML for $sendLink")
-                sendReason = "send:noEmbed"
+                Log.e(name, "LuluStream: no player iframe and no mirror link on $pageUrl")
             }
-        } else {
-            Log.d(name, "Send: no send.now link on $pageUrl")
-        }
 
-        // 3) Extra sources: the page also lists file-host mirrors (StreamTape, DoodStream).
-        // Always run these: they must stay even when LuluStream or Send works.
-        if (document != null) {
-            val mirrors = anchors.filter { mirror ->
-                listOf("streamtape.", "dood.", "doodstream.", "lulustream.", "send.now")
-                    .any { mirror.contains(it, true) }
-            }
-            for (mirror in mirrors) {
-                // LuluStream and Send have their own paths above. RapidGator is skipped.
-                if (mirror.contains("lulustream.", true) || mirror.contains("send.now", true)) continue
-                try {
-                    loadExtractor(mirror, pageUrl, subtitleCallback, { link ->
-                        found = true
-                        callback.invoke(link)
-                    })
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.e(name, "Mirror extractor failed: ${e.message}")
+            // 2) Send (send.now): starts after LuluStream so a Lulu WebView fallback gets
+            // the shared WebView lock first.
+            if (sendLink != null) {
+                launch {
+                    Log.d(name, "Send link: $sendLink")
+                    val reason = resolveSend(sendLink, callback)
+                    sendReason = reason
+                    if (reason == null) found.set(true)
                 }
+            } else {
+                Log.d(name, "Send: no send.now link on $pageUrl")
             }
         }
 
         // No stream at all: emit one diagnostic link so the reason is visible on screen.
-        if (!found) {
+        if (!found.get()) {
             val reason = listOfNotNull(luluReason, sendReason).joinToString(" ")
             val diagName = "DEBUG: $reason"
             Log.e(name, "loadLinks diagnostic: $diagName -> $diagUrl")
@@ -340,16 +317,67 @@ class HdPornFull : MainAPI() {
                     this.quality = Qualities.Unknown.value
                 }
             )
-            found = true
+            found.set(true)
         }
 
-        return found
+        return found.get()
+    }
+
+    /**
+     * Resolves one send.now link: WebView HTML, media URLs, short probe, emit.
+     * Returns an error reason, or null when at least one link was emitted.
+     */
+    private suspend fun resolveSend(sendLink: String, callback: (ExtractorLink) -> Unit): String? {
+        val sendPage = fetchSendPage(sendLink)
+        if (sendPage == null) {
+            Log.e(name, "Send: WebView gave no HTML for $sendLink")
+            return "send:noEmbed"
+        }
+        val media = sendMediaUrls(sendPage.html, sendPage.hits)
+        Log.d(
+            name,
+            "Send page: final=${sendPage.finalUrl} chars=${sendPage.html.length} " +
+                "media=${media.size} hits=${sendPage.hits.size} title='${sendPage.title}'"
+        )
+        if (media.isEmpty()) {
+            Log.e(name, "Send: no playable media URL on ${sendPage.finalUrl} (download page or challenge)")
+            return "send:noMedia"
+        }
+        val referer = sendPage.finalUrl
+        // Probe all candidates at the same time with a short ranged GET.
+        val probes = coroutineScope {
+            media.map { candidate ->
+                async {
+                    val isVideo = !candidate.contains(".m3u8", true)
+                    candidate to probeMedia(candidate, referer, isVideo)
+                }
+            }.awaitAll()
+        }
+        val verified = mutableListOf<String>()
+        var lastFail = "send:notPlayable"
+        for ((candidate, probe) in probes) {
+            if (probe.ok) {
+                verified.add(candidate)
+            } else {
+                lastFail = "send:${probe.reason}"
+                Log.e(name, "Send: skip unplayable media $candidate (${probe.reason})")
+            }
+        }
+        if (verified.isEmpty()) {
+            Log.e(name, "Send: no playable media URL on $referer")
+            return lastFail
+        }
+        Log.d(name, "Send verified: ${verified.size} media, default ua, referer=$referer")
+        for (verifiedUrl in verified) emitSend(verifiedUrl, referer, callback)
+        return null
     }
 
     /**
      * Resolves a LuluStream embed. The m3u8 token is bound to the exact user agent that
      * fetched the embed, so the plain fetch and the player must use the same default
      * agent. The WebView fallback also uses the default agent for the same reason.
+     * Links are emitted at once, without a verify GET: a slow check must never hide the
+     * LuluStream source.
      */
     private suspend fun resolveLulu(
         embedUrl: String,
@@ -381,6 +409,7 @@ class HdPornFull : MainAPI() {
 
         // 2) WebView fallback, also with the default agent so the token matches the player.
         if (streams.isEmpty()) {
+            Log.d(name, "LuluStream: plain fetch gave no stream, starting WebView fallback")
             var wvPage: EmbedPage? = null
             var wvError: String? = null
             try {
@@ -394,11 +423,15 @@ class HdPornFull : MainAPI() {
             val wvStreams = streamsFrom(wvPage?.html, wvPage?.hits.orEmpty())
             val wvChars = wvPage?.html?.length ?: 0
             val wvPacked = wvPage?.html?.let { HdPornFullExtractor.hasPackedScript(it) } ?: false
-            Log.d(
-                name,
-                "Lulu WebView: final=${wvPage?.finalUrl ?: "-"} chars=$wvChars packed=$wvPacked " +
-                    "streams=${wvStreams.size} hits=${wvPage?.hits?.size ?: 0} err=${wvError ?: "-"}"
-            )
+            if (wvPage == null) {
+                Log.e(name, "Lulu WebView: no HTML for $embedUrl (${wvError ?: "timeout or empty"})")
+            } else {
+                Log.d(
+                    name,
+                    "Lulu WebView: final=${wvPage.finalUrl} chars=$wvChars packed=$wvPacked " +
+                        "streams=${wvStreams.size} hits=${wvPage.hits.size} title='${wvPage.title}'"
+                )
+            }
             if (wvPage != null && wvStreams.isNotEmpty()) {
                 page = wvPage
                 streams = wvStreams
@@ -407,10 +440,11 @@ class HdPornFull : MainAPI() {
             }
         }
 
-        if (page == null || streams.isEmpty()) {
+        val resolved = page
+        if (resolved == null || streams.isEmpty()) {
             val reason = when {
-                page == null && error != null -> "embedErr:$error"
-                page == null -> "noEmbed:$code"
+                resolved == null && error != null -> "embedErr:$error"
+                resolved == null -> "noEmbed:$code"
                 chars > 0 && !packed -> "noPacked:${chars}ch"
                 else -> "noStream:${chars}ch"
             }
@@ -419,67 +453,27 @@ class HdPornFull : MainAPI() {
         }
 
         val linkName = "$name - LuluStream"
-        var emitted = false
-        var lastFail = "noStream:${chars}ch"
         for (streamUrl in streams) {
             val isHls = streamUrl.contains(".m3u8", true)
-            val probe = probeMedia(streamUrl, page.finalUrl, isVideo = !isHls)
-            if (!probe.ok) {
-                lastFail = (if (isHls) "m3u8:" else "mp4:") + probe.reason
-                Log.e(name, "LuluStream: skip $streamUrl (${probe.reason})")
-                continue
-            }
-            if (isHls) {
-                val links = try {
-                    M3u8Helper.generateM3u8(
-                        source = name,
-                        streamUrl = streamUrl,
-                        referer = page.finalUrl,
-                        headers = emptyMap(),
-                        name = linkName
-                    )
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.e(name, "Lulu m3u8 parse failed: ${e.message}")
-                    emptyList()
+            Log.d(
+                name,
+                "LuluStream link: ${if (isHls) "HLS" else "mp4"} $streamUrl " +
+                    "(default ua, referer=${resolved.finalUrl})"
+            )
+            callback.invoke(
+                newExtractorLink(
+                    source = name,
+                    name = linkName,
+                    url = streamUrl,
+                    type = if (isHls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                ) {
+                    this.referer = resolved.finalUrl
+                    this.quality = Qualities.Unknown.value
                 }
-                if (links.isNotEmpty()) {
-                    links.forEach { link -> callback.invoke(link) }
-                    emitted = true
-                    Log.d(name, "Lulu via plain fetch: ${links.size} links, default ua, referer=${page.finalUrl}")
-                    continue
-                }
-                callback.invoke(
-                    newExtractorLink(
-                        source = name,
-                        name = linkName,
-                        url = streamUrl,
-                        type = ExtractorLinkType.M3U8
-                    ) {
-                        this.referer = page.finalUrl
-                        this.quality = Qualities.Unknown.value
-                    }
-                )
-                emitted = true
-                Log.d(name, "Lulu via plain fetch: raw m3u8 emitted, default ua, referer=${page.finalUrl}")
-            } else {
-                callback.invoke(
-                    newExtractorLink(
-                        source = name,
-                        name = linkName,
-                        url = streamUrl,
-                        type = ExtractorLinkType.VIDEO
-                    ) {
-                        this.referer = page.finalUrl
-                        this.quality = Qualities.Unknown.value
-                    }
-                )
-                emitted = true
-                Log.d(name, "Lulu via plain fetch: mp4 emitted, default ua, referer=${page.finalUrl}")
-            }
+            )
         }
-        return if (emitted) true to "ok" else false to lastFail
+        Log.d(name, "LuluStream emitted ${streams.size} link(s) at once, default ua, referer=${resolved.finalUrl}")
+        return true to "ok"
     }
 
     /** One page as opened in the WebView: HTML, final URL, agent, media hits and title. */
@@ -512,14 +506,14 @@ class HdPornFull : MainAPI() {
         val headers = mutableMapOf("Accept" to "*/*")
         if (isVideo) headers["Range"] = "bytes=0-1023"
         return try {
-            val response = withTimeoutOrNull(10_000L) {
+            val response = withTimeoutOrNull(PROBE_TIMEOUT_MS) {
                 app.get(
                     url,
                     headers = headers,
                     referer = referer,
                     allowRedirects = true,
                     verify = false,
-                    timeout = 10_000L
+                    timeout = PROBE_TIMEOUT_MS
                 )
             } ?: return Probe(false, "timeout")
             val code = response.code
@@ -768,6 +762,13 @@ class HdPornFull : MainAPI() {
                                 "media=${hits.size}, ready=$ready, ua=$ua"
                         )
                         if (ready || usedMs >= timeoutMs) {
+                            if (!ready) {
+                                Log.e(
+                                    name,
+                                    "$logLabel WebView timeout after $usedMs ms for $url " +
+                                        "(state=$state, challenge=$challenge, chars=${html?.length ?: 0})"
+                                )
+                            }
                             finish(html?.let { EmbedPage(it, finalUrl, ua, hits.toList(), pageTitle) })
                         } else {
                             poll?.let { main.postDelayed(it, POLL_MS) }
@@ -834,7 +835,12 @@ class HdPornFull : MainAPI() {
 
                 view.loadUrl(url)
                 main.postDelayed(poll, settleMs + 1500L)
-                main.postDelayed({ finish(null) }, timeoutMs)
+                main.postDelayed({
+                    if (!done.get()) {
+                        Log.e(name, "$logLabel WebView hard timeout after $timeoutMs ms for $url")
+                    }
+                    finish(null)
+                }, timeoutMs)
 
                 cont.invokeOnCancellation {
                     main.post {
@@ -1423,7 +1429,9 @@ class HdPornFull : MainAPI() {
         /** Wait after onPageFinished before the embed HTML is read. */
         const val EMBED_JS_DELAY_MS = 2_500L
         const val EMBED_WEBVIEW_TIMEOUT_MS = 12_000L
-        const val EMBED_PLAIN_TIMEOUT_MS = 12_000L
+        const val EMBED_PLAIN_TIMEOUT_MS = 6_000L
+        /** Short check for one Send media URL. */
+        const val PROBE_TIMEOUT_MS = 6_000L
         /** Send: the Cloudflare challenge can need a tap on the visible checkbox. */
         const val SEND_JS_DELAY_MS = 2_000L
         const val SEND_WEBVIEW_TIMEOUT_MS = 35_000L
