@@ -24,7 +24,6 @@ import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.SearchResponseList
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
-import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.fixUrl
 import com.lagradost.cloudstream3.mainPageOf
@@ -247,26 +246,14 @@ class HdPornFull : MainAPI() {
 
         coroutineScope {
             // 3) Extra sources: the page also lists file-host mirrors (StreamTape, DoodStream).
-            // They do not need the WebView lock, so they start together with LuluStream
-            // and show up first. LuluStream and Send have their own paths; RapidGator is skipped.
+            // They are resolved by this plugin first, so their user agent matches the
+            // player and they always appear. The shared extractor is the fallback.
+            // LuluStream and Send have their own paths; RapidGator is skipped.
             if (document != null) {
                 launch {
-                    val mirrors = anchors.filter { mirror ->
-                        listOf("streamtape.", "dood.", "doodstream.", "lulustream.", "send.now")
-                            .any { mirror.contains(it, true) }
-                    }
-                    for (mirror in mirrors) {
-                        if (mirror.contains("lulustream.", true) || mirror.contains("send.now", true)) continue
-                        try {
-                            loadExtractor(mirror, pageUrl, subtitleCallback, { link ->
-                                found.set(true)
-                                callback.invoke(link)
-                            })
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            Log.e(name, "Mirror extractor failed: ${e.message}")
-                        }
+                    resolveMirrors(anchors, pageUrl, subtitleCallback) { link ->
+                        found.set(true)
+                        callback.invoke(link)
                     }
                 }
             }
@@ -468,13 +455,193 @@ class HdPornFull : MainAPI() {
                     type = if (isHls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
                 ) {
                     this.referer = resolved.finalUrl
+                    // The m3u8 token is bound to the exact agent that fetched the embed.
+                    // The player gets that same agent here, so child playlists and
+                    // segments answer 200/206 instead of 403.
+                    this.headers = mapOf("User-Agent" to LULU_UA)
                     this.quality = Qualities.Unknown.value
                 }
             )
         }
-        Log.d(name, "LuluStream emitted ${streams.size} link(s) at once, default ua, referer=${resolved.finalUrl}")
+        Log.d(name, "LuluStream emitted ${streams.size} link(s) at once, ua=LULU_UA, referer=${resolved.finalUrl}")
         return true to "ok"
     }
+
+    /**
+     * StreamTape and DoodStream. The plugin resolves them itself, with the same user agent
+     * on the embed and on the player, so the sources always appear. When a resolver gives
+     * nothing, the shared extractor (the v12 path) is tried last.
+     */
+    private suspend fun resolveMirrors(
+        anchors: List<String>,
+        pageUrl: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        emit: (ExtractorLink) -> Unit
+    ) {
+        val streamTape = anchors.filter { it.contains("streamtape.", true) }.distinct()
+        // /d/ and /e/ point at the same file: keep one embed link per file.
+        val dood = anchors.filter { isDoodUrl(it) }.map { it.replace("/d/", "/e/") }.distinct()
+
+        for (mirror in streamTape) {
+            var ok = false
+            try {
+                ok = resolveStreamTape(mirror, pageUrl, emit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(name, "StreamTape failed for $mirror: ${e.javaClass.simpleName} ${e.message}")
+            }
+            if (!ok) loadMirrorExtractor(mirror, pageUrl, subtitleCallback, emit)
+        }
+
+        for (mirror in dood) {
+            var ok = false
+            try {
+                ok = resolveDood(mirror, pageUrl, emit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(name, "DoodStream failed for $mirror: ${e.javaClass.simpleName} ${e.message}")
+            }
+            if (!ok) loadMirrorExtractor(mirror, pageUrl, subtitleCallback, emit)
+        }
+    }
+
+    /** The shared extractor list, used only when this plugin finds no stream for a mirror. */
+    private suspend fun loadMirrorExtractor(
+        mirror: String,
+        pageUrl: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        emit: (ExtractorLink) -> Unit
+    ) {
+        try {
+            loadExtractor(mirror, pageUrl, subtitleCallback, emit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(name, "Mirror extractor failed for $mirror: ${e.message}")
+        }
+    }
+
+    /**
+     * StreamTape: the video page holds the direct file link in the hidden #botlink element
+     * (or builds it from two JS parts). The link is emitted at once with the agent used to
+     * read the page, so it plays.
+     */
+    private suspend fun resolveStreamTape(
+        url: String,
+        pageUrl: String,
+        emit: (ExtractorLink) -> Unit
+    ): Boolean {
+        val response = app.get(
+            url,
+            headers = mapOf(
+                "User-Agent" to LULU_UA,
+                "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+            ),
+            referer = pageUrl,
+            allowRedirects = true,
+            timeout = MIRROR_TIMEOUT_MS
+        )
+        val html = response.text
+        var link = Regex("""id=["']botlink["'][^>]*>\s*([^<]+)""")
+            .find(html)?.groupValues?.get(1)?.trim().orEmpty()
+        if (!link.contains("get_video", true)) {
+            // Variant: '//streamtape.to/get_video?i' + ('xcdd=...').substring(1).substring(2)
+            val js = Regex(
+                """innerHTML\s*=\s*'//([^']+)'\s*\+\s*\('([^']+)'\)\.substring\(1\)\.substring\(2\)"""
+            ).find(html)
+            if (js != null) {
+                link = "https://" + js.groupValues[1] + js.groupValues[2].drop(3)
+            }
+        }
+        if (!link.contains("get_video", true)) {
+            Log.e(name, "StreamTape: no botlink on ${response.url} (${html.length} chars)")
+            return false
+        }
+        val direct = if (link.startsWith("http")) link else "https://" + link.trimStart('/')
+        Log.d(name, "StreamTape link: $direct (referer=$pageUrl, ua=LULU_UA)")
+        emit(
+            newExtractorLink(
+                source = name,
+                name = "$name - StreamTape",
+                url = direct,
+                type = ExtractorLinkType.VIDEO
+            ) {
+                this.referer = pageUrl
+                this.headers = mapOf("User-Agent" to LULU_UA)
+                this.quality = Qualities.Unknown.value
+            }
+        )
+        return true
+    }
+
+    /**
+     * DoodStream: the embed page holds /pass_md5/<expiry>/<token> on the host it redirected
+     * to. The pass_md5 body is the file base; the token and expiry make the full link.
+     */
+    private suspend fun resolveDood(
+        url: String,
+        pageUrl: String,
+        emit: (ExtractorLink) -> Unit
+    ): Boolean {
+        val embedUrl = url.replace("/d/", "/e/")
+        val response = app.get(
+            embedUrl,
+            headers = mapOf(
+                "User-Agent" to LULU_UA,
+                "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+            ),
+            referer = pageUrl,
+            allowRedirects = true,
+            timeout = MIRROR_TIMEOUT_MS
+        )
+        val html = response.text
+        val match = Regex("""/pass_md5/([^/]*)/([^/']*)""").find(html)
+        if (match == null) {
+            Log.e(name, "DoodStream: no pass_md5 on ${response.url} (${html.length} chars, captcha?)")
+            return false
+        }
+        val host = runCatching { URI(response.url).host }.getOrNull()
+        if (host.isNullOrBlank()) {
+            Log.e(name, "DoodStream: no host for ${response.url}")
+            return false
+        }
+        val expiry = match.groupValues[1]
+        val token = match.groupValues[2]
+        val base = app.get(
+            "https://$host${match.value}",
+            headers = mapOf("User-Agent" to LULU_UA),
+            referer = response.url,
+            timeout = MIRROR_TIMEOUT_MS
+        ).text.trim()
+        if (!base.startsWith("http")) {
+            Log.e(name, "DoodStream: pass_md5 gave no file URL for ${response.url}")
+            return false
+        }
+        val direct = if (token.isNotEmpty() && expiry.isNotEmpty()) {
+            "$base?token=$token&expiry=${expiry}000"
+        } else {
+            base
+        }
+        Log.d(name, "DoodStream link: $direct (referer=https://$host/)")
+        emit(
+            newExtractorLink(
+                source = name,
+                name = "$name - DoodStream",
+                url = direct,
+                type = ExtractorLinkType.VIDEO
+            ) {
+                this.referer = "https://$host/"
+                this.headers = mapOf("User-Agent" to LULU_UA)
+                this.quality = Qualities.Unknown.value
+            }
+        )
+        return true
+    }
+
+    private fun isDoodUrl(url: String): Boolean =
+        url.contains("doodstream.", true) || url.contains("dood.", true)
 
     /** One page as opened in the WebView: HTML, final URL, agent, media hits and title. */
     private data class EmbedPage(
@@ -592,7 +759,7 @@ class HdPornFull : MainAPI() {
                     settleMs = EMBED_JS_DELAY_MS,
                     allowedHosts = LULU_HOSTS,
                     logLabel = "Lulu",
-                    userAgentOverride = USER_AGENT
+                    userAgentOverride = LULU_UA
                 )
             }
         } finally {
@@ -858,12 +1025,14 @@ class HdPornFull : MainAPI() {
      * the HTTP code.
      */
     private suspend fun fetchEmbedPlain(url: String, referer: String): Pair<EmbedPage?, Int> {
-        // No User-Agent header: Cloudstream's default agent is sent here and later by the
-        // player. The m3u8 token is bound to that exact agent.
+        // LULU_UA is sent here, in the WebView fallback and in the emitted link. The m3u8
+        // token is bound to the exact agent that fetched the embed; Cloudstream's default
+        // agent (Chrome/149) gets HTTP 403 from the CDN on every playlist and segment.
         val response = withTimeoutOrNull(EMBED_PLAIN_TIMEOUT_MS) {
             app.get(
                 url,
                 headers = mapOf(
+                    "User-Agent" to LULU_UA,
                     "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                     "Accept-Language" to "en-US,en;q=0.9"
                 ),
@@ -885,7 +1054,7 @@ class HdPornFull : MainAPI() {
             "Lulu plain $url -> HTTP $code, final $finalUrl (${body.length} chars, challenge=$challenge)"
         )
         val page = if (code in 200..299 && !challenge) {
-            EmbedPage(body, finalUrl, USER_AGENT)
+            EmbedPage(body, finalUrl, LULU_UA)
         } else {
             null
         }
@@ -1430,6 +1599,17 @@ class HdPornFull : MainAPI() {
         const val EMBED_JS_DELAY_MS = 2_500L
         const val EMBED_WEBVIEW_TIMEOUT_MS = 12_000L
         const val EMBED_PLAIN_TIMEOUT_MS = 6_000L
+        /** One StreamTape or DoodStream embed request. */
+        const val MIRROR_TIMEOUT_MS = 12_000L
+
+        /**
+         * Fixed desktop agent for LuluStream (and the file-host mirrors). The m3u8 token is
+         * bound to it, so the embed request, the WebView and the player must all use it.
+         * Verified: this agent gets 200 on the master m3u8, the child playlist and a segment;
+         * Chrome/149 and mobile agents get 403.
+         */
+        const val LULU_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         /** Short check for one Send media URL. */
         const val PROBE_TIMEOUT_MS = 6_000L
         /** Send: the Cloudflare challenge can need a tap on the visible checkbox. */
