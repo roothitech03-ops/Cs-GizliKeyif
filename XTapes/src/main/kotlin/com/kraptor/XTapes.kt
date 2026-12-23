@@ -17,8 +17,13 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.utils.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.nodes.Document
 import javax.crypto.Cipher
@@ -474,9 +479,10 @@ class XTapes : MainAPI() {
     @Volatile private var webViewUserAgent: String? = null
     @Volatile private var webViewBlockedUntil = 0L
     @Volatile private var webViewFailures = 0
+    @Volatile private var directBlocked = false
 
-    /** At most three WebViews at the same time; every other request fails fast. */
-    private val webViewSlots = Semaphore(3)
+    /** At most four fallback WebViews at the same time; every other request fails fast. */
+    private val webViewSlots = Semaphore(4)
 
     private data class HtmlResult(val html: String, val finalUrl: String)
 
@@ -493,11 +499,17 @@ class XTapes : MainAPI() {
     }
 
     /**
-     * Plain HTTP first with a short timeout. On a challenge the page is loaded in a
-     * WebView. Returns null quickly, so a slow section never holds the home screen.
+     * Plain HTTP succeeds only on networks where Cloudflare does not challenge it.
+     * Otherwise one shared WebView holds the Cloudflare clearance and fetches pages
+     * with same-origin JavaScript. Every home row can then load at the same time,
+     * instead of all rows competing for a few WebView slots and failing fast.
      */
     private suspend fun fetchHtml(url: String): HtmlResult? {
-        directFetch(url)?.let { return it }
+        if (!directBlocked) {
+            directFetch(url)?.let { return it }
+        }
+
+        fetchViaSession(url)?.let { return it }
 
         val rendered = renderBlockedPage(url, READY_JS)
         if (rendered != null && !isChallengeHtml(rendered)) {
@@ -507,7 +519,7 @@ class XTapes : MainAPI() {
         if (rendered != null) Log.e("XTapes", "WebView still returned a challenge page for $url")
 
         // Retry plain HTTP now that cookies and user agent come from the WebView.
-        return directFetch(url)
+        return if (directBlocked) null else directFetch(url)
     }
 
     private suspend fun fetchPage(url: String): FetchedPage? {
@@ -531,7 +543,10 @@ class XTapes : MainAPI() {
                 "XTapes",
                 "HTTP $url -> ${response.code} (${body.length} chars, challenge=$blocked, cookie=${!cachedCookie.isNullOrBlank()})"
             )
-            if (blocked) null else HtmlResult(body, response.url)
+            if (blocked) {
+                directBlocked = true
+                null
+            } else HtmlResult(body, response.url)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -560,6 +575,164 @@ class XTapes : MainAPI() {
             .getMethod("currentApplication")
             .invoke(null) as? Context
     }.getOrNull()
+
+    // ---------------------------------------------------- shared WebView session
+
+    private val sessionMutex = Mutex()
+    @Volatile private var sessionWebView: WebView? = null
+    @Volatile private var sessionReady = false
+    @Volatile private var sessionFailedUntil = 0L
+
+    private fun createSessionWebView(context: Context): WebView? = try {
+        WebView(context.applicationContext).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.loadsImagesAutomatically = false
+            settings.blockNetworkImage = true
+            settings.cacheMode = WebSettings.LOAD_DEFAULT
+            runCatching { webViewUserAgent = settings.userAgentString }
+            runCatching { CookieManager.getInstance().setAcceptCookie(true) }
+            runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(this, true) }
+        }
+    } catch (e: Exception) {
+        Log.e("XTapes", "Session WebView could not be created: ${e.message}")
+        null
+    }
+
+    private suspend fun destroySessionWebView() {
+        sessionReady = false
+        val view = sessionWebView
+        sessionWebView = null
+        if (view != null) {
+            withContext(Dispatchers.Main) {
+                runCatching { view.stopLoading() }
+                runCatching { view.destroy() }
+            }
+        }
+    }
+
+    /**
+     * Returns the shared WebView after it has loaded the site and passed Cloudflare.
+     * Concurrent callers wait on the mutex, so the challenge is done only once.
+     */
+    private suspend fun getSessionWebView(): WebView? {
+        sessionWebView?.takeIf { sessionReady }?.let { return it }
+        if (System.currentTimeMillis() < sessionFailedUntil) return null
+        return sessionMutex.withLock {
+            sessionWebView?.takeIf { sessionReady }?.let { return@withLock it }
+            if (System.currentTimeMillis() < sessionFailedUntil) return@withLock null
+            val context = appContext() ?: run {
+                Log.e("XTapes", "Session WebView: no application context available")
+                return@withLock null
+            }
+            val view = sessionWebView ?: createSessionWebView(context)?.also { sessionWebView = it }
+                ?: return@withLock null
+            val ready = loadAndAwaitReady(view, "$mainUrl/?filtre=date&cat=0", SESSION_TIMEOUT_MS)
+            if (ready) {
+                sessionReady = true
+                cachedCookie = cookieFor(mainUrl)
+                Log.d("XTapes", "Session WebView ready")
+                view
+            } else {
+                Log.e("XTapes", "Session WebView could not pass the security challenge")
+                sessionFailedUntil = System.currentTimeMillis() + SESSION_RETRY_MS
+                destroySessionWebView()
+                null
+            }
+        }
+    }
+
+    private suspend fun loadAndAwaitReady(view: WebView, url: String, timeoutMs: Long): Boolean =
+        withTimeoutOrNull(timeoutMs + 2000L) {
+            suspendCancellableCoroutine { cont ->
+                Handler(Looper.getMainLooper()).post {
+                    val done = AtomicBoolean(false)
+                    val start = System.currentTimeMillis()
+                    fun finish(ok: Boolean) {
+                        if (!done.compareAndSet(false, true)) return
+                        if (cont.isActive) cont.resume(ok)
+                    }
+                    lateinit var poll: Runnable
+                    poll = Runnable {
+                        if (done.get() || !cont.isActive) return@Runnable
+                        view.evaluateJavascript(READY_JS) { state ->
+                            if (done.get() || !cont.isActive) return@evaluateJavascript
+                            if (state?.contains("ready") == true) {
+                                finish(true)
+                            } else if (System.currentTimeMillis() - start >= timeoutMs) {
+                                finish(false)
+                            } else {
+                                view.postDelayed(poll, 600L)
+                            }
+                        }
+                    }
+                    view.loadUrl(url)
+                    view.postDelayed(poll, 1500L)
+                    view.postDelayed({ finish(false) }, timeoutMs)
+                    cont.invokeOnCancellation {
+                        Handler(Looper.getMainLooper()).post { done.set(true) }
+                    }
+                }
+            }
+        } ?: false
+
+    private suspend fun evaluateJs(view: WebView, script: String, timeoutMs: Long): String? =
+        withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine { cont ->
+                Handler(Looper.getMainLooper()).post {
+                    if (!cont.isActive) return@post
+                    runCatching {
+                        view.evaluateJavascript(script) { raw ->
+                            if (cont.isActive) cont.resume(raw)
+                        }
+                    }.onFailure {
+                        if (cont.isActive) cont.resume(null)
+                    }
+                }
+            }
+        }
+
+    /**
+     * Fetches [url] from inside the cleared site page. The request carries the
+     * WebView's Cloudflare cookie and browser fingerprint, so parallel calls all
+     * succeed without new WebViews or new challenges.
+     */
+    private suspend fun fetchViaSession(url: String): HtmlResult? {
+        val view = getSessionWebView() ?: return null
+        val id = "f" + System.nanoTime()
+        val qid = JSONObject.quote(id)
+        val qurl = JSONObject.quote(url)
+        val startJs = """(function(){window.__xtF=window.__xtF||{};window.__xtF[$qid]=null;fetch($qurl,{credentials:'include',headers:{'Accept':'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'}}).then(function(r){return r.text().then(function(t){window.__xtF[$qid]={status:r.status,url:r.url,text:t};});}).catch(function(e){window.__xtF[$qid]={error:String(e)};});return 'started';})()"""
+        if (evaluateJs(view, startJs, 4000L) == null) return null
+        val deadline = System.currentTimeMillis() + SESSION_FETCH_TIMEOUT_MS
+        var outcome: JSONObject? = null
+        while (System.currentTimeMillis() < deadline) {
+            delay(300L)
+            val raw = evaluateJs(view, "window.__xtF && window.__xtF[$qid] ? window.__xtF[$qid] : null", 3000L)
+                ?: continue
+            if (raw.isBlank() || raw == "null") continue
+            outcome = runCatching { JSONObject(raw) }.getOrNull()
+            if (outcome != null) break
+        }
+        evaluateJs(view, "(function(){try{delete window.__xtF[$qid];}catch(e){}return 'ok';})()", 2000L)
+        if (outcome == null) {
+            Log.e("XTapes", "Session fetch timed out for $url")
+            return null
+        }
+        if (outcome.has("error")) {
+            Log.e("XTapes", "Session fetch failed for $url: ${outcome.optString("error")}")
+            return null
+        }
+        val status = outcome.optInt("status", 0)
+        val text = outcome.optString("text")
+        val finalUrl = outcome.optString("url").takeIf { it.startsWith("http://") || it.startsWith("https://") } ?: url
+        if (status !in 200..299 || text.isBlank() || isChallengeHtml(text)) {
+            Log.e("XTapes", "Session fetch got HTTP $status or a challenge for $url")
+            return null
+        }
+        Log.d("XTapes", "Session fetch $url -> HTTP $status (${text.length} chars)")
+        return HtmlResult(text, finalUrl)
+    }
 
     /**
      * Loads [url] itself in a WebView (no fetch() inside the page, no user agent override)
@@ -816,7 +989,10 @@ return 'wait';})()"""
         const val SPA_IV_SALT_HEX = "1f5101f5dd1f5111f6aa1f6e126a1"
         const val DIRECT_TIMEOUT_MS = 9_000L
         const val RENDER_TIMEOUT_MS = 16_000L
-        const val SLOT_WAIT_MS = 3_000L
+        const val SLOT_WAIT_MS = 10_000L
+        const val SESSION_TIMEOUT_MS = 20_000L
+        const val SESSION_FETCH_TIMEOUT_MS = 12_000L
+        const val SESSION_RETRY_MS = 30_000L
         const val BLOCK_AFTER_FAILURE_MS = 45_000L
         const val EMPTY_GRACE_MS = 5_000L
         const val POLL_MS = 1_200L
