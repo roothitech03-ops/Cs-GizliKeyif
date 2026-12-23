@@ -21,6 +21,9 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.nodes.Document
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import org.jsoup.nodes.Element
 import java.net.URI
 import java.net.URLEncoder
@@ -28,8 +31,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
 class XTapes : MainAPI() {
-    // Use each response's final URL below so .la/.tw canonical-host redirects do not corrupt embed resolution.
-    override var mainUrl = "https://xtapes.la"
+    // Use each response's final URL below so any host redirect does not corrupt embed resolution.
+    override var mainUrl = "https://xtapes.tw"
     override var name = "XTapes"
     override val hasMainPage = true
     override var lang = "en"
@@ -46,7 +49,10 @@ class XTapes : MainAPI() {
 
     // These are player hosts that CloudStream's extractor registry can resolve.
     // XTapes may expose them as links instead of iframe elements.
-    private val playerHostHints = listOf("74k.io", "88z.io", "sextapes.to", "streamtape", "mixdrop", "dood", "bigwarp")
+    private val playerHostHints = listOf(
+        "74k.io", "88z.io", "sextapes.to", "38x.io", "65s.io", "my3cloud", "playmogo",
+        "streamtape", "mixdrop", "dood", "bigwarp"
+    )
 
     // Entries are kept only where the current route was verified to resolve to that listing.
     override val mainPage = mainPageOf(
@@ -57,7 +63,7 @@ class XTapes : MainAPI() {
         "$mainUrl/4k-porn-104363/" to "4K",
         "$mainUrl/796584/" to "Anal",
         "$mainUrl/761395/" to "Asian",
-        "$mainUrl/792684/" to "Big Tits",
+        "$mainUrl/692684/" to "Big Tits",
         "$mainUrl/blowjob-oral-cok-sucking-pussy-licking-45105/" to "Blowjob",
         "$mainUrl/creampie-cum-inside-352895/" to "Creampie",
         "$mainUrl/lesbian-porn-videos-047434/" to "Lesbian",
@@ -137,10 +143,25 @@ class XTapes : MainAPI() {
                 ?.substringBefore(",")
                 ?.substringBefore(" ")
         }
-        val posterUrl = posterCandidate?.let { resolveUrl(baseUrl, it) }
+        val posterUrl = posterCandidate?.let { resolveUrl(baseUrl, it) }?.let { fixPosterUrl(it) }
         return newMovieSearchResponse(title.trim(), href, TvType.NSFW) {
             this.posterUrl = posterUrl
         }
+    }
+
+    /**
+     * XTapes hot-links every poster from 44x.io, which answers plain image requests
+     * with a Cloudflare challenge (HTTP 403). WordPress Photon (i0.wp.com) fetches
+     * the same file server-side and returns the image, so thumbnails load in the app.
+     */
+    private fun fixPosterUrl(url: String): String {
+        val host = runCatching { URI(url).host?.lowercase() }.getOrNull() ?: return url
+        if (host == "44x.io" || host.endsWith(".44x.io")) {
+            val path = runCatching { URI(url).rawPath }.getOrNull() ?: return url
+            val query = runCatching { URI(url).rawQuery }.getOrNull()
+            return "https://i0.wp.com/$host$path" + if (query.isNullOrBlank()) "" else "?$query"
+        }
+        return url
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
@@ -189,14 +210,14 @@ class XTapes : MainAPI() {
             document.selectFirst("meta[itemprop=thumbnailUrl]")?.attr("content"),
             document.selectFirst("meta[property=og:image]")?.attr("content"),
             document.selectFirst("meta[name=twitter:image]")?.attr("content")
-        ).firstNotNullOfOrNull { resolveUrl(pageUrl, it) }
-        val description = document.selectFirst("div.infotext")?.text()?.trim()
-            ?.takeIf { it.isNotBlank() }
+        ).firstNotNullOfOrNull { resolveUrl(pageUrl, it) }?.let { fixPosterUrl(it) }
+        val description = document.selectFirst("meta[name=description]")?.attr("content")?.trim()
+            ?.takeIf { it.isNotBlank() && !it.startsWith("Watch ", ignoreCase = true) }
+            ?: document.selectFirst("div.infotext")?.text()?.trim()
+                ?.takeIf { it.isNotBlank() }
             ?: document.selectFirst("span[itemprop=description]")?.attr("content")?.trim()
                 ?.takeIf { it.isNotBlank() }
             ?: document.selectFirst("meta[property=og:description]")?.attr("content")?.trim()
-                ?.takeIf { it.isNotBlank() }
-            ?: document.selectFirst("meta[name=description]")?.attr("content")?.trim()
                 ?.takeIf { it.isNotBlank() }
 
         val allTags = document.select("a[rel=tag]")
@@ -293,9 +314,9 @@ class XTapes : MainAPI() {
                     extract74kLinks(embedDocument.html(), embed74k)
                 }
                 if (links != null) {
-                    links.hls4?.let { addHlsLink("XTapes - HLS4", it, embed74k, reportLink); got74kDirectLinks = true }
-                    links.hls2?.let { addHlsLink("XTapes - HLS2", it, embed74k, reportLink); got74kDirectLinks = true }
-                    links.hls3?.let { addHlsLink("XTapes - HLS3", it, embed74k, reportLink); got74kDirectLinks = true }
+                    links.hls4?.let { if (addHlsLink("XTapes - 74k HLS4", it, embed74k, reportLink)) got74kDirectLinks = true }
+                    links.hls3?.let { if (addHlsLink("XTapes - 74k HLS3", it, embed74k, reportLink)) got74kDirectLinks = true }
+                    links.hls2?.let { if (addHlsLink("XTapes - 74k HLS2", it, embed74k, reportLink)) got74kDirectLinks = true }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -314,14 +335,15 @@ class XTapes : MainAPI() {
         }
 
         // Try every player so the user gets sources from all of them and can pick the fastest.
+        val doodCandidates = mutableListOf<String>()
         for (playerUrl in playerUrls) {
             // 74k.io was already unpacked above; skip it here to avoid duplicate work.
             if (got74kDirectLinks && (isHostOrSubdomain(playerUrl, "74k.io") || isHostOrSubdomain(playerUrl, "sextapes.to"))) continue
             if (embed74kBlockedByChallenge && isHostOrSubdomain(playerUrl, "74k.io")) continue
             if (isHostOrSubdomain(playerUrl, "88z.io")) {
                 try {
-                    Log.d("XTapes", "Found 88z.io player; extracting via WebView")
-                    if (extractViaWebView(playerUrl, reportLink)) foundLink = true
+                    Log.d("XTapes", "Found 88z.io player; extracting")
+                    if (!extractSpaLinks(playerUrl, reportLink) && extractViaWebView(playerUrl, reportLink)) foundLink = true
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -331,10 +353,6 @@ class XTapes : MainAPI() {
             }
 
             if (isHostOrSubdomain(playerUrl, "sextapes.to")) {
-                // The fast unpack block above owns the primary embed (it returns
-                // early on success, so reaching here means direct HTTP failed).
-                // Only the registered extractor is tried now; the old WebView retry
-                // duplicated the main-page WebView backstop with another 20s wait.
                 try {
                     loadExtractor(playerUrl, pageUrl, subtitleCallback, reportLink)
                 } catch (e: CancellationException) {
@@ -344,6 +362,30 @@ class XTapes : MainAPI() {
                 }
                 continue
             }
+
+            // DoodStream clones (my3cloud.com, playmogo.com) hide the stream behind a
+            // Cloudflare Turnstile captcha. A hidden WebView can only pass it when
+            // Turnstile passes without interaction, so these are tried last.
+            if (isDoodHost(playerUrl)) {
+                Log.d("XTapes", "Found DoodStream player (Turnstile captcha): $playerUrl")
+                doodCandidates.add(playerUrl)
+                continue
+            }
+
+            // 38x.io / 65s.io and new rotating hosts use one SPA player with an
+            // encrypted /api/stream/tracking response.
+            if (isSpaHost(playerUrl) || !isKnownPlayerHost(playerUrl)) {
+                try {
+                    Log.d("XTapes", "Extracting SPA player: $playerUrl")
+                    if (extractSpaLinks(playerUrl, reportLink)) foundLink = true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e("XTapes", "SPA extraction failed for $playerUrl: ${e.message}")
+                }
+                continue
+            }
+
             var playerFoundLink = false
             val playerReportLink: (ExtractorLink) -> Unit = { link ->
                 if (link.url.isNotBlank()) {
@@ -362,6 +404,20 @@ class XTapes : MainAPI() {
                     Log.e("XTapes", "Error loading extractor for $host: ${e.message}")
                 }
             }
+        }
+
+        if (!foundLink && doodCandidates.isNotEmpty()) {
+            for (doodUrl in doodCandidates) {
+                Log.d("XTapes", "Trying DoodStream player in WebView: $doodUrl")
+                try {
+                    if (extractDoodViaWebView(doodUrl, reportLink)) foundLink = true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e("XTapes", "DoodStream WebView failed for $doodUrl: ${e.message}")
+                }
+            }
+            if (!foundLink) Log.e("XTapes", "DoodStream player(s) skipped: Cloudflare Turnstile captcha was not solved")
         }
 
         // Last resort for pages that expose a direct source rather than an iframe.
@@ -657,7 +713,107 @@ if(b.indexOf('verify you are human')>=0||b.indexOf('checking your browser')>=0)r
 if(document.readyState==='complete'&&b.length>200)return 'empty';
 return 'wait';})()"""
 
+    /**
+     * DoodStream clones (my3cloud.com, playmogo.com) show a Cloudflare Turnstile
+     * captcha before the player loads. A hidden WebView can pass it only when
+     * Turnstile accepts the browser without a user tap; if no stream request is
+     * seen, nothing is emitted so the user never gets a broken link.
+     */
+    private suspend fun extractDoodViaWebView(
+        embedUrl: String,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val context = appContext() ?: run {
+            Log.e("XTapes", "DoodStream WebView: no application context available")
+            return false
+        }
+        val capturedUrl = suspendCancellableCoroutine { cont ->
+            Handler(Looper.getMainLooper()).post {
+                val done = AtomicBoolean(false)
+                val webView = WebView(context).apply {
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.mediaPlaybackRequiresUserGesture = false
+                    runCatching { webViewUserAgent = settings.userAgentString }
+                    runCatching { CookieManager.getInstance().setAcceptCookie(true) }
+                    runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(this, true) }
+                }
+                val nudgeJs = """(function(){function muteAll(){document.querySelectorAll('video,audio').forEach(function(e){try{e.muted=true;e.volume=0;}catch(x){}});}muteAll();if(window.__xtDood){return;}window.__xtDood=1;var c=document.querySelector('.captcha_l');if(c){try{c.click();}catch(e){}}else{var b=document.querySelector('.vjs-big-play-button, .jw-display-icon-display, video');if(b){try{b.click();}catch(e){}}var v=document.querySelector('video');if(v&&v.play){try{v.play();}catch(e){}}}})()"""
+                fun stopView() {
+                    runCatching { webView.stopLoading() }
+                    runCatching { webView.destroy() }
+                }
+                val poll = object : Runnable {
+                    override fun run() {
+                        if (done.get() || !cont.isActive) return
+                        webView.evaluateJavascript(nudgeJs, null)
+                        Handler(Looper.getMainLooper()).postDelayed(this, 2_000L)
+                    }
+                }
+                webView.webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                        val url = request.url.toString()
+                        val lower = url.lowercase()
+                        val isStream = lower.contains(".m3u8") || lower.contains(".mp4")
+                        val isAdNetwork = listOf(
+                            "doubleclick", "googlesyndication", "googleads", "imasdk", "exoclick",
+                            "adnxs", "pubmatic", "rubicon", "criteo", "outbrain", "taboola", "izerv"
+                        ).any { lower.contains(it) }
+                        if (isStream && !isAdNetwork && done.compareAndSet(false, true)) {
+                            if (cont.isActive) cont.resume(url)
+                            view.post { stopView() }
+                        }
+                        return super.shouldInterceptRequest(view, request)
+                    }
+
+                    override fun onPageFinished(view: WebView, url: String?) {
+                        if (done.get()) return
+                        view.evaluateJavascript(nudgeJs, null)
+                        view.postDelayed(poll, 1_500L)
+                    }
+                }
+                webView.loadUrl(embedUrl)
+                Handler(Looper.getMainLooper()).postDelayed({
+                    if (done.compareAndSet(false, true)) {
+                        if (cont.isActive) cont.resume(null)
+                        stopView()
+                    }
+                }, 22_000L)
+                cont.invokeOnCancellation {
+                    Handler(Looper.getMainLooper()).post {
+                        done.set(true)
+                        stopView()
+                    }
+                }
+            }
+        }
+        val streamUrl = capturedUrl ?: run {
+            Log.e("XTapes", "DoodStream WebView captured no stream for $embedUrl")
+            return false
+        }
+        val isHls = streamUrl.contains(".m3u8", ignoreCase = true)
+        callback(
+            newExtractorLink(
+                source = name,
+                name = "XTapes - DoodStream",
+                url = streamUrl,
+                type = if (isHls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+            ) {
+                this.referer = embedUrl
+                this.quality = Qualities.Unknown.value
+                this.headers = mapOf(
+                    "User-Agent" to (webViewUserAgent ?: browserHeaders.getValue("User-Agent")),
+                    "Referer" to embedUrl
+                )
+            }
+        )
+        Log.d("XTapes", "DoodStream WebView captured: $streamUrl")
+        return true
+    }
+
     private companion object {
+        const val SPA_KEY_HEX = "1d54a1d53c1d56e1d6811d53c1d6831d"
+        const val SPA_IV_SALT_HEX = "1f5101f5dd1f5111f6aa1f6e126a1"
         const val DIRECT_TIMEOUT_MS = 9_000L
         const val RENDER_TIMEOUT_MS = 16_000L
         const val SLOT_WAIT_MS = 3_000L
@@ -823,11 +979,28 @@ return 'wait';})()"""
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val streamUrl = resolveUrl(embedUrl, rawUrl) ?: return false
-        if (!streamUrl.contains(".m3u8", ignoreCase = true)) return false
         val origin = try {
             URI(embedUrl).let { "${it.scheme}://${it.rawAuthority}" }
         } catch (_: Exception) {
             "https://74k.io"
+        }
+        val linkHeaders = mapOf(
+            "User-Agent" to browserHeaders.getValue("User-Agent"),
+            "Origin" to origin,
+            "Referer" to embedUrl
+        )
+        val playable = try {
+            val check = app.get(streamUrl, headers = linkHeaders, referer = embedUrl)
+            check.code in 200..299 && check.text.contains("#EXTM3U", ignoreCase = true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e("XTapes", "Stream check failed for $label: ${e.message}")
+            false
+        }
+        if (!playable) {
+            Log.e("XTapes", "Skipping $label stream (not playable): $streamUrl")
+            return false
         }
         callback(
             newExtractorLink(
@@ -838,14 +1011,158 @@ return 'wait';})()"""
             ) {
                 this.referer = embedUrl
                 this.quality = Qualities.Unknown.value
-                this.headers = mapOf(
-                    "User-Agent" to browserHeaders.getValue("User-Agent"),
-                    "Origin" to origin,
-                    "Referer" to embedUrl
-                )
+                this.headers = linkHeaders
             }
         )
         return true
+    }
+
+    private fun isSpaHost(url: String): Boolean {
+        val host = runCatching { URI(url).host?.lowercase() }.getOrNull() ?: return false
+        return host == "38x.io" || host.endsWith(".38x.io") || host == "65s.io" || host.endsWith(".65s.io")
+    }
+
+    private fun isDoodHost(url: String): Boolean {
+        val host = runCatching { URI(url).host?.lowercase() }.getOrNull() ?: return false
+        return host.contains("my3cloud") || host.contains("playmogo") || host.contains("dood")
+    }
+
+    private fun spaIvFor(host: String): String {
+        val hostHex = bytesToHex(host.lowercase().toByteArray(Charsets.UTF_8))
+        return (SPA_IV_SALT_HEX + hostHex).take(32).padEnd(32, '0')
+    }
+
+    private fun hexToBytes(hex: String): ByteArray {
+        val clean = hex.trim()
+        require(clean.length % 2 == 0) { "Invalid hex length" }
+        return ByteArray(clean.length / 2) { i ->
+            clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+    }
+
+    private fun bytesToHex(bytes: ByteArray): String =
+        bytes.joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+    private fun aesCbcEncryptHex(plain: String, keyHex: String, ivHex: String): String {
+        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+        cipher.init(
+            Cipher.ENCRYPT_MODE,
+            SecretKeySpec(hexToBytes(keyHex), "AES"),
+            IvParameterSpec(hexToBytes(ivHex))
+        )
+        return bytesToHex(cipher.doFinal(plain.toByteArray(Charsets.UTF_8)))
+    }
+
+    private fun aesCbcDecryptHex(cipherHex: String, keyHex: String, ivHex: String): String {
+        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+        cipher.init(
+            Cipher.DECRYPT_MODE,
+            SecretKeySpec(hexToBytes(keyHex), "AES"),
+            IvParameterSpec(hexToBytes(ivHex))
+        )
+        return String(cipher.doFinal(hexToBytes(cipherHex)), Charsets.UTF_8)
+    }
+
+    /**
+     * 38x.io / 65s.io player flow:
+     * 1. AES-CBC encrypt the embed slug with the fixed player key and a host-derived IV.
+     * 2. GET /api/stream/tracking?c=<hex>&transport=body -> hex payload in the x-tracking header.
+     * 3. Decrypt the payload with the same key/IV -> {"stream":{tiktok,tiktok_alt,hls,direct}}.
+     * 4. Validate each manifest with the headers the app player will send.
+     */
+    private suspend fun extractSpaLinks(embedUrl: String, callback: (ExtractorLink) -> Unit): Boolean {
+        val uri = runCatching { URI(embedUrl) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase() ?: return false
+        val slug = uri.path?.trim('/')?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: return false
+        val origin = "${uri.scheme}://${uri.rawAuthority}"
+        val keyHex = SPA_KEY_HEX
+        val ivHex = spaIvFor(host)
+        val token = try {
+            aesCbcEncryptHex(slug, keyHex, ivHex)
+        } catch (e: Exception) {
+            Log.e("XTapes", "SPA token encrypt failed for $host: ${e.message}")
+            return false
+        }
+        val apiHeaders = browserHeaders + mapOf(
+            "Referer" to embedUrl,
+            "Origin" to origin,
+            "Accept" to "application/json, text/plain, */*"
+        )
+        val response = try {
+            app.get("$origin/api/stream/tracking?c=$token&transport=body", headers = apiHeaders, referer = embedUrl)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e("XTapes", "SPA API request failed for $host: ${e.message}")
+            return false
+        }
+        var payload: String? = response.headers["x-tracking"]
+        if (payload.isNullOrBlank()) {
+            val body = response.text
+            payload = Regex("\"tracking\"\\s*:\\s*\"([0-9a-fA-F]+)\"").find(body)?.groupValues?.get(1)
+                ?: Regex("\"x-tracking\"\\s*:\\s*\"([0-9a-fA-F]+)\"").find(body)?.groupValues?.get(1)
+        }
+        val trackingHex = payload?.trim().orEmpty()
+        if (trackingHex.isBlank()) {
+            Log.e("XTapes", "SPA API returned no tracking payload for $host (HTTP ${response.code})")
+            return false
+        }
+        val stream = try {
+            JSONObject(aesCbcDecryptHex(trackingHex, keyHex, ivHex)).optJSONObject("stream")
+        } catch (e: Exception) {
+            Log.e("XTapes", "SPA payload decrypt failed for $host: ${e.message}")
+            null
+        }
+        if (stream == null) {
+            Log.e("XTapes", "SPA payload has no stream object for $host")
+            return false
+        }
+        var got = false
+        val fields = listOf(
+            "tiktok" to "CDN 1",
+            "tiktok_alt" to "CDN 2",
+            "hls" to "HLS",
+            "direct" to "Direct"
+        )
+        for ((field, label) in fields) {
+            val raw = stream.optString(field).trim()
+            if (raw.isBlank() || raw == "null") continue
+            val streamUrl = resolveUrl(embedUrl, raw) ?: continue
+            val isHls = !streamUrl.contains(".mp4", ignoreCase = true)
+            val linkHeaders = mapOf(
+                "User-Agent" to browserHeaders.getValue("User-Agent"),
+                "Referer" to embedUrl,
+                "Origin" to origin
+            )
+            val playable = if (!isHls) true else try {
+                val check = app.get(streamUrl, headers = linkHeaders, referer = embedUrl)
+                check.code in 200..299 && check.text.contains("#EXTM3U", ignoreCase = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("XTapes", "SPA stream check failed ($field) for $host: ${e.message}")
+                false
+            }
+            if (!playable) {
+                Log.e("XTapes", "Skipping $field stream for $host: manifest is not playable")
+                continue
+            }
+            callback(
+                newExtractorLink(
+                    source = name,
+                    name = "XTapes - $host ($label)",
+                    url = streamUrl,
+                    type = if (isHls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                ) {
+                    this.referer = embedUrl
+                    this.quality = Qualities.Unknown.value
+                    this.headers = linkHeaders
+                }
+            )
+            got = true
+        }
+        if (!got) Log.e("XTapes", "SPA player $embedUrl returned no playable streams")
+        return got
     }
 
     private data class HlsLinks(
