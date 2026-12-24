@@ -55,3 +55,17 @@ Files:
 - Paging marker: `<link rel="next" href=".../page/2/">` in `<head>`.
 - LuluStream itself is NOT behind Cloudflare, so the embed step uses normal HTTP.
 - Cookie/session data was deleted. The scraper's earlier hook script is not kept (scope changed).
+
+## v15 live checks (2026-12-24, VM, hdpornfull pages blocked by Cloudflare)
+- LuluStream embed `https://lulustream.com/e/8mfgg12b5u21` -> 200 at `luplaylu.com`, packed script
+  unpacks to `https://cdn1017.cdn-tnmr.org/hls2/.../master.m3u8?t=..&s=..`.
+  With UA Chrome/120 + Referer/Origin: master 200 (`application/vnd.apple.mpegurl`),
+  child playlist 200, segment 206 (200 kB). Without the UA header: 403 on all three.
+- StreamTape `https://streamtape.to/v/Pvm2R4eLWqi0v2w/` -> 200. The page holds three hidden
+  elements; the real file link is built by JS and `ideoooolink` is a decoy (wrong id).
+  Real URL: `https://streamtape.to/get_video?id=Pvm2R4eLWqi0v2w&expires=..&ip=..&token=..&stream=1`
+  -> 302 `video/mp4` -> CDN 206 `ftyp`/`isom` (verified). Without `&stream=1` or with the
+  decoy token the server answers 500.
+- DoodStream `https://doodstream.com/e/bc3egt06ubuq` -> 301 `my3cloud.com`, Turnstile captcha
+  for this datacenter IP, so `pass_md5` could not be read here. A phone on mobile data should pass.
+- Site pages still answer 403 from the VM, so mirror lists were taken from the sample page.
