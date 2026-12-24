@@ -1,15 +1,19 @@
 package com.kraptor
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebSettings
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import com.lagradost.api.Log
@@ -22,7 +26,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.nodes.Document
@@ -91,14 +94,14 @@ class XTapes : MainAPI() {
 
         val page = fetchPage(url)
         if (page == null) {
-            Log.e("XTapes", "No HTML for listing $url; returning an empty section")
-            return emptySection(request.name)
+            Log.e("XTapes", "No HTML for listing $url; showing a Cloudflare message card")
+            return messageSection(request.name, lastError.ifBlank { CHECK_FAILED_MESSAGE })
         }
         val finalPageUrl = page.url
         val document = page.document
         if (document.isSecurityChallenge()) {
             Log.e("XTapes", "Cloudflare security challenge blocked video listing: $url")
-            return emptySection(request.name)
+            return messageSection(request.name, CHECK_FAILED_MESSAGE)
         }
         val home = document.select("ul.listing-tube li, ul.listing-videos li")
             .mapNotNull { it.toSearchResult(finalPageUrl) }
@@ -113,10 +116,17 @@ class XTapes : MainAPI() {
         )
     }
 
-    private fun emptySection(name: String): HomePageResponse = newHomePageResponse(
-        list = HomePageList(name = name, list = emptyList(), isHorizontalImages = true),
-        hasNext = false
-    )
+    /** One clear message card instead of a silent empty row. */
+    private fun messageSection(name: String, message: String): HomePageResponse {
+        val card = newMovieSearchResponse(message, "$mainUrl/#cloudflare-message", TvType.NSFW)
+        return newHomePageResponse(
+            list = HomePageList(name = name, list = listOf(card), isHorizontalImages = true),
+            hasNext = false
+        )
+    }
+
+    private fun messageSearchCard(message: String): SearchResponse =
+        newMovieSearchResponse(message, "$mainUrl/#cloudflare-message", TvType.NSFW)
 
     private fun Document.isSecurityChallenge(): Boolean =
         title().contains("just a moment", ignoreCase = true) ||
@@ -173,12 +183,12 @@ class XTapes : MainAPI() {
         val encodedQuery = URLEncoder.encode(query, Charsets.UTF_8.name())
         val page = fetchPage("$mainUrl/?s=$encodedQuery")
         if (page == null) {
-            Log.e("XTapes", "No HTML for search results")
-            return emptyList()
+            Log.e("XTapes", "No HTML for search results; showing a Cloudflare message card")
+            return listOf(messageSearchCard(lastError.ifBlank { CHECK_FAILED_MESSAGE }))
         }
         if (page.document.isSecurityChallenge()) {
             Log.e("XTapes", "Cloudflare security challenge blocked search results")
-            return emptyList()
+            return listOf(messageSearchCard(CHECK_FAILED_MESSAGE))
         }
         return page.document.select("ul.listing-tube li, ul.listing-videos li")
             .mapNotNull { it.toSearchResult(page.url) }
@@ -474,15 +484,7 @@ class XTapes : MainAPI() {
 
     // ---------------------------------------------------------- network layer
 
-    /** Cookies and user agent of the WebView that passed the challenge. */
-    @Volatile private var cachedCookie: String? = null
-    @Volatile private var webViewUserAgent: String? = null
-    @Volatile private var webViewBlockedUntil = 0L
-    @Volatile private var webViewFailures = 0
-    @Volatile private var directBlocked = false
-
-    /** At most four fallback WebViews at the same time; every other request fails fast. */
-    private val webViewSlots = Semaphore(4)
+    // Session state lives in the companion object, so it survives a new provider instance.
 
     private data class HtmlResult(val html: String, val finalUrl: String)
 
@@ -500,26 +502,21 @@ class XTapes : MainAPI() {
 
     /**
      * Plain HTTP succeeds only on networks where Cloudflare does not challenge it.
-     * Otherwise one shared WebView holds the Cloudflare clearance and fetches pages
-     * with same-origin JavaScript. Every home row can then load at the same time,
-     * instead of all rows competing for a few WebView slots and failing fast.
+     * On a challenge one WebView is shown so the user can solve the check. After that
+     * the same WebView and its cookies load every category, search and page request.
      */
     private suspend fun fetchHtml(url: String): HtmlResult? {
+        if (sessionReady) {
+            fetchViaSession(url)?.let { return it }
+            directFetch(url)?.let { return it }
+            return null
+        }
         if (!directBlocked) {
             directFetch(url)?.let { return it }
         }
-
-        fetchViaSession(url)?.let { return it }
-
-        val rendered = renderBlockedPage(url, READY_JS)
-        if (rendered != null && !isChallengeHtml(rendered)) {
-            cachedCookie = cookieFor(url)
-            return HtmlResult(rendered, url)
-        }
-        if (rendered != null) Log.e("XTapes", "WebView still returned a challenge page for $url")
-
-        // Retry plain HTTP now that cookies and user agent come from the WebView.
-        return if (directBlocked) null else directFetch(url)
+        ensureSession(url) ?: return null
+        directFetch(url)?.let { return it }
+        return fetchViaSession(url)
     }
 
     private suspend fun fetchPage(url: String): FetchedPage? {
@@ -544,7 +541,7 @@ class XTapes : MainAPI() {
                 "HTTP $url -> ${response.code} (${body.length} chars, challenge=$blocked, cookie=${!cachedCookie.isNullOrBlank()})"
             )
             if (blocked) {
-                directBlocked = true
+                if (!sessionReady) directBlocked = true
                 null
             } else HtmlResult(body, response.url)
         } catch (e: CancellationException) {
@@ -576,24 +573,70 @@ class XTapes : MainAPI() {
             .invoke(null) as? Context
     }.getOrNull()
 
-    // ---------------------------------------------------- shared WebView session
+    // ---------------------------------------------------- visible WebView session
 
-    private val sessionMutex = Mutex()
-    @Volatile private var sessionWebView: WebView? = null
-    @Volatile private var sessionReady = false
-    @Volatile private var sessionFailedUntil = 0L
+    /** The Activity on top, by reflection. A WebView needs it to render like a visible browser. */
+    private fun topActivity(): Activity? {
+        return try {
+            val atClass = Class.forName("android.app.ActivityThread")
+            val thread = atClass.getMethod("currentActivityThread").invoke(null) ?: return null
+            val direct = try {
+                atClass.getMethod("getTopActivity").invoke(thread) as? Activity
+            } catch (_: Exception) {
+                null
+            }
+            if (direct != null) return direct
 
-    private fun createSessionWebView(context: Context): WebView? = try {
-        WebView(context.applicationContext).apply {
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.loadsImagesAutomatically = false
-            settings.blockNetworkImage = true
-            settings.cacheMode = WebSettings.LOAD_DEFAULT
-            runCatching { webViewUserAgent = settings.userAgentString }
-            runCatching { CookieManager.getInstance().setAcceptCookie(true) }
-            runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(this, true) }
+            val field = try {
+                atClass.getDeclaredField("mActivities")
+            } catch (_: Exception) {
+                null
+            } ?: return null
+            field.isAccessible = true
+            val activities = field.get(thread) as? Map<*, *> ?: return null
+            for (record in activities.values) {
+                if (record == null) continue
+                val activity = try {
+                    val recordClass = record.javaClass
+                    val paused = recordClass.getDeclaredField("paused").apply { isAccessible = true }
+                        .getBoolean(record)
+                    if (paused) null
+                    else recordClass.getDeclaredField("activity").apply { isAccessible = true }
+                        .get(record) as? Activity
+                } catch (_: Exception) {
+                    null
+                }
+                if (activity != null) return activity
+            }
+            null
+        } catch (_: Exception) {
+            null
         }
+    }
+
+    private fun createSessionWebView(context: Context, activity: Activity?): WebView? = try {
+        val view = if (activity != null) WebView(activity) else WebView(context.applicationContext)
+        view.settings.javaScriptEnabled = true
+        view.settings.domStorageEnabled = true
+        // Images must load: Cloudflare can show a picture check on the visible page.
+        view.settings.loadsImagesAutomatically = true
+        view.settings.blockNetworkImage = false
+        view.settings.cacheMode = WebSettings.LOAD_DEFAULT
+        // Native user agent: Cloudflare binds its cookie to it.
+        runCatching { webViewUserAgent = view.settings.userAgentString }
+        runCatching { CookieManager.getInstance().setAcceptCookie(true) }
+        runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(view, true) }
+        if (activity != null) {
+            val parent = (activity.window?.decorView as? ViewGroup)
+                ?: activity.findViewById<ViewGroup>(android.R.id.content)
+            if (parent != null) {
+                view.alpha = 0.01f
+                parent.addView(view, ViewGroup.LayoutParams(1, 1))
+            } else {
+                Log.e("XTapes", "Session WebView: no parent view")
+            }
+        }
+        view
     } catch (e: Exception) {
         Log.e("XTapes", "Session WebView could not be created: ${e.message}")
         null
@@ -606,75 +649,214 @@ class XTapes : MainAPI() {
         if (view != null) {
             withContext(Dispatchers.Main) {
                 runCatching { view.stopLoading() }
+                runCatching { (view.parent as? ViewGroup)?.removeView(view) }
                 runCatching { view.destroy() }
             }
         }
     }
 
     /**
-     * Returns the shared WebView after it has loaded the site and passed Cloudflare.
-     * Concurrent callers wait on the mutex, so the challenge is done only once.
+     * Loads [url] in the shared WebView. If Cloudflare does not pass by itself, the
+     * WebView becomes visible so the user can solve the check. Runs one time only.
      */
-    private suspend fun getSessionWebView(): WebView? {
+    private suspend fun ensureSession(url: String): WebView? {
         sessionWebView?.takeIf { sessionReady }?.let { return it }
         if (System.currentTimeMillis() < sessionFailedUntil) return null
-        return sessionMutex.withLock {
-            sessionWebView?.takeIf { sessionReady }?.let { return@withLock it }
-            if (System.currentTimeMillis() < sessionFailedUntil) return@withLock null
-            val context = appContext() ?: run {
-                Log.e("XTapes", "Session WebView: no application context available")
-                return@withLock null
+        val acquired = withTimeoutOrNull(SOLVE_WAIT_MS) {
+            solveMutex.lock()
+            true
+        } ?: false
+        if (!acquired) {
+            Log.e("XTapes", "Cloudflare check is still open; giving up for $url")
+            lastError = CHECK_BUSY_MESSAGE
+            return null
+        }
+        return try {
+            sessionWebView?.takeIf { sessionReady }?.let { return it }
+            if (System.currentTimeMillis() < sessionFailedUntil) return null
+            val activity = topActivity()
+            val context = activity ?: appContext()
+            if (context == null) {
+                Log.e("XTapes", "Session WebView: no context available")
+                lastError = CHECK_NO_CONTEXT_MESSAGE
+                return null
             }
-            val view = sessionWebView ?: createSessionWebView(context)?.also { sessionWebView = it }
-                ?: return@withLock null
-            val ready = loadAndAwaitReady(view, "$mainUrl/?filtre=date&cat=0", SESSION_TIMEOUT_MS)
-            if (ready) {
+            val view = sessionWebView ?: createSessionWebView(context, activity)?.also { sessionWebView = it }
+                ?: run {
+                    lastError = CHECK_NO_CONTEXT_MESSAGE
+                    return null
+                }
+            // A new check needs images again.
+            runCatching {
+                view.settings.loadsImagesAutomatically = true
+                view.settings.blockNetworkImage = false
+            }
+            val solved = solveChallengeInView(view, url)
+            if (solved) {
                 sessionReady = true
-                cachedCookie = cookieFor(mainUrl)
-                Log.d("XTapes", "Session WebView ready")
+                directBlocked = false
+                lastError = ""
+                cachedCookie = cookieFor(url)
+                runCatching { view.settings.userAgentString }.getOrNull()?.takeIf { it.isNotBlank() }
+                    ?.let { webViewUserAgent = it }
+                // Hide the page and stop image loading: the page stays alive for fetch().
+                withContext(Dispatchers.Main) {
+                    runCatching {
+                        val parent = view.parent as? ViewGroup
+                        val params = view.layoutParams
+                        if (parent != null && params != null) {
+                            params.width = 1
+                            params.height = 1
+                            parent.updateViewLayout(view, params)
+                        }
+                        view.alpha = 0.01f
+                        view.settings.loadsImagesAutomatically = false
+                        view.settings.blockNetworkImage = true
+                    }
+                }
+                Log.d("XTapes", "Cloudflare check passed; session WebView is ready")
                 view
             } else {
-                Log.e("XTapes", "Session WebView could not pass the security challenge")
+                Log.e("XTapes", "Cloudflare check not passed in time for $url")
+                lastError = CHECK_TIMEOUT_MESSAGE
                 sessionFailedUntil = System.currentTimeMillis() + SESSION_RETRY_MS
                 destroySessionWebView()
                 null
             }
+        } finally {
+            solveMutex.unlock()
         }
     }
 
-    private suspend fun loadAndAwaitReady(view: WebView, url: String, timeoutMs: Long): Boolean =
-        withTimeoutOrNull(timeoutMs + 2000L) {
+    /**
+     * Loads [url] in [view] and waits until the real page is shown. After
+     * [VISIBLE_AFTER_MS] the view is shown with a short message so the user can solve
+     * the Cloudflare check. Hard limit [SOLVE_TIMEOUT_MS].
+     */
+    private suspend fun solveChallengeInView(view: WebView, url: String): Boolean =
+        withTimeoutOrNull(SOLVE_TIMEOUT_MS + 3000L) {
             suspendCancellableCoroutine { cont ->
                 Handler(Looper.getMainLooper()).post {
+                    val main = Handler(Looper.getMainLooper())
                     val done = AtomicBoolean(false)
                     val start = System.currentTimeMillis()
+                    var poll: Runnable? = null
+
                     fun finish(ok: Boolean) {
                         if (!done.compareAndSet(false, true)) return
+                        poll?.let { main.removeCallbacks(it) }
                         if (cont.isActive) cont.resume(ok)
                     }
-                    lateinit var poll: Runnable
-                    poll = Runnable {
-                        if (done.get() || !cont.isActive) return@Runnable
-                        view.evaluateJavascript(READY_JS) { state ->
-                            if (done.get() || !cont.isActive) return@evaluateJavascript
-                            if (state?.contains("ready") == true) {
-                                finish(true)
-                            } else if (System.currentTimeMillis() - start >= timeoutMs) {
-                                finish(false)
-                            } else {
-                                view.postDelayed(poll, 600L)
+
+                    // The user can tap a Turnstile checkbox only on a visible page.
+                    fun showView() {
+                        val parent = view.parent as? ViewGroup ?: return
+                        runCatching {
+                            val height = (view.resources.displayMetrics.heightPixels * 0.7f).toInt()
+                            val params = view.layoutParams ?: ViewGroup.LayoutParams(1, 1)
+                            params.width = ViewGroup.LayoutParams.MATCH_PARENT
+                            params.height = height
+                            parent.updateViewLayout(view, params)
+                            view.alpha = 1f
+                            view.bringToFront()
+                            Log.d("XTapes", "WebView made visible for the Cloudflare check: $url")
+                            runCatching {
+                                Toast.makeText(view.context, CHECK_VISIBLE_MESSAGE, Toast.LENGTH_LONG).show()
                             }
                         }
                     }
+
+                    var madeVisible = false
+                    val pollRunnable = object : Runnable {
+                        override fun run() {
+                            if (done.get() || !cont.isActive) return
+                            view.evaluateJavascript(READY_JS) { state ->
+                                if (done.get() || !cont.isActive) return@evaluateJavascript
+                                val elapsed = System.currentTimeMillis() - start
+                                val ready = state?.contains("ready") == true
+                                if (!ready && !madeVisible && elapsed >= VISIBLE_AFTER_MS) {
+                                    madeVisible = true
+                                    showView()
+                                }
+                                if (ready) {
+                                    view.evaluateJavascript(
+                                        "document.querySelectorAll('video,audio').forEach(function(e){try{e.muted=true;e.volume=0;}catch(x){}});",
+                                        null
+                                    )
+                                    Log.d("XTapes", "WebView passed the Cloudflare check after $elapsed ms")
+                                    finish(true)
+                                } else if (elapsed >= SOLVE_TIMEOUT_MS) {
+                                    Log.e("XTapes", "WebView Cloudflare check timeout after $elapsed ms")
+                                    finish(false)
+                                } else {
+                                    main.postDelayed(this, POLL_MS)
+                                }
+                            }
+                        }
+                    }
+                    poll = pollRunnable
+
+                    view.webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): Boolean {
+                            val target = request?.url?.toString() ?: return false
+                            return !isSiteOrCloudflareHost(target)
+                        }
+
+                        @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+                        override fun shouldOverrideUrlLoading(view: WebView?, target: String?): Boolean {
+                            return target != null && !isSiteOrCloudflareHost(target)
+                        }
+
+                        override fun onPageFinished(view: WebView, pageUrl: String?) {
+                            if (done.get()) return
+                            // Mute media while the user solves the check.
+                            view.evaluateJavascript(
+                                "document.querySelectorAll('video,audio').forEach(function(e){try{e.muted=true;e.volume=0;}catch(x){}});",
+                                null
+                            )
+                        }
+
+                        override fun onReceivedError(
+                            view: WebView,
+                            request: WebResourceRequest?,
+                            error: WebResourceError?
+                        ) {
+                            if (request?.isForMainFrame != true) return
+                            Log.e("XTapes", "WebView error ${error?.errorCode}: ${error?.description} for $url")
+                        }
+
+                        override fun onReceivedHttpError(
+                            view: WebView,
+                            request: WebResourceRequest?,
+                            errorResponse: WebResourceResponse?
+                        ) {
+                            if (request?.isForMainFrame != true) return
+                            Log.e("XTapes", "WebView HTTP ${errorResponse?.statusCode} for ${request.url}")
+                        }
+                    }
+
                     view.loadUrl(url)
-                    view.postDelayed(poll, 1500L)
-                    view.postDelayed({ finish(false) }, timeoutMs)
+                    main.postDelayed({ pollRunnable.run() }, 1500L)
+                    main.postDelayed({ finish(false) }, SOLVE_TIMEOUT_MS)
+
                     cont.invokeOnCancellation {
-                        Handler(Looper.getMainLooper()).post { done.set(true) }
+                        main.post {
+                            done.set(true)
+                            poll?.let { main.removeCallbacks(it) }
+                        }
                     }
                 }
             }
         } ?: false
+
+    private fun isSiteOrCloudflareHost(url: String): Boolean {
+        val host = runCatching { URI(url).host?.lowercase() }.getOrNull() ?: return false
+        return host == "xtapes.tw" || host.endsWith(".xtapes.tw") ||
+            host == "cloudflare.com" || host.endsWith(".cloudflare.com")
+    }
 
     private suspend fun evaluateJs(view: WebView, script: String, timeoutMs: Long): String? =
         withTimeoutOrNull(timeoutMs) {
@@ -698,7 +880,7 @@ class XTapes : MainAPI() {
      * succeed without new WebViews or new challenges.
      */
     private suspend fun fetchViaSession(url: String): HtmlResult? {
-        val view = getSessionWebView() ?: return null
+        val view = sessionWebView?.takeIf { sessionReady } ?: return null
         val id = "f" + System.nanoTime()
         val qid = JSONObject.quote(id)
         val qurl = JSONObject.quote(url)
@@ -728,6 +910,11 @@ class XTapes : MainAPI() {
         val finalUrl = outcome.optString("url").takeIf { it.startsWith("http://") || it.startsWith("https://") } ?: url
         if (status !in 200..299 || text.isBlank() || isChallengeHtml(text)) {
             Log.e("XTapes", "Session fetch got HTTP $status or a challenge for $url")
+            if (status == 403 || isChallengeHtml(text)) {
+                // Clearance may have expired: the next refresh solves the check again.
+                sessionReady = false
+                lastError = CHECK_FAILED_MESSAGE
+            }
             return null
         }
         Log.d("XTapes", "Session fetch $url -> HTTP $status (${text.length} chars)")
@@ -985,17 +1172,51 @@ return 'wait';})()"""
     }
 
     private companion object {
+        /** Cookies and user agent of the WebView that passed the challenge. */
+        @Volatile private var cachedCookie: String? = null
+        @Volatile private var webViewUserAgent: String? = null
+        @Volatile private var webViewBlockedUntil = 0L
+        @Volatile private var webViewFailures = 0
+        @Volatile private var directBlocked = false
+
+        /** Clear message shown in a row when the Cloudflare check is not passed. */
+        @Volatile private var lastError: String = ""
+
+        /** One Cloudflare check at a time. Other requests wait here and reuse the result. */
+        private val solveMutex = Mutex()
+        @Volatile private var sessionWebView: WebView? = null
+        @Volatile private var sessionReady = false
+        @Volatile private var sessionFailedUntil = 0L
+
+        /** At most four fallback WebViews at the same time; every other request fails fast. */
+        private val webViewSlots = Semaphore(4)
+
         const val SPA_KEY_HEX = "1d54a1d53c1d56e1d6811d53c1d6831d"
         const val SPA_IV_SALT_HEX = "1f5101f5dd1f5111f6aa1f6e126a1"
         const val DIRECT_TIMEOUT_MS = 9_000L
         const val RENDER_TIMEOUT_MS = 16_000L
         const val SLOT_WAIT_MS = 10_000L
-        const val SESSION_TIMEOUT_MS = 20_000L
+        /** Total WebView wait for the Cloudflare check, same as HdPornFull. */
+        const val SOLVE_TIMEOUT_MS = 90_000L
+        /** Other rows wait this long for the one Cloudflare check. */
+        const val SOLVE_WAIT_MS = 100_000L
+        /** After this, the WebView becomes visible so the user can solve the check. */
+        const val VISIBLE_AFTER_MS = 20_000L
         const val SESSION_FETCH_TIMEOUT_MS = 12_000L
-        const val SESSION_RETRY_MS = 30_000L
+        const val SESSION_RETRY_MS = 20_000L
         const val BLOCK_AFTER_FAILURE_MS = 45_000L
         const val EMPTY_GRACE_MS = 5_000L
         const val POLL_MS = 1_200L
+        const val CHECK_VISIBLE_MESSAGE =
+            "XTapes: Cloudflare check. Tap the checkbox in the page, then wait."
+        const val CHECK_FAILED_MESSAGE =
+            "Cloudflare check needed. Pull to refresh, then solve the check on the page."
+        const val CHECK_TIMEOUT_MESSAGE =
+            "Cloudflare check not passed in time. Pull to refresh and solve the check."
+        const val CHECK_BUSY_MESSAGE =
+            "Cloudflare check is still open. Finish it, then pull to refresh."
+        const val CHECK_NO_CONTEXT_MESSAGE =
+            "Could not open the Cloudflare check. Open XTapes again."
     }
 
     private suspend fun extractViaWebView(
