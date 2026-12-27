@@ -3,6 +3,7 @@ package com.kraptor
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
+import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import android.view.ViewGroup
@@ -614,8 +615,11 @@ class XTapes : MainAPI() {
         }
     }
 
+    /** Must run on the main thread: a WebView cannot be created from a worker thread. */
+    @SuppressLint("SetJavaScriptEnabled")
     private fun createSessionWebView(context: Context, activity: Activity?): WebView? = try {
         val view = if (activity != null) WebView(activity) else WebView(context.applicationContext)
+        Log.d("XTapes", "Cloudflare check: WebView created (activity=${activity != null})")
         view.settings.javaScriptEnabled = true
         view.settings.domStorageEnabled = true
         // Images must load: Cloudflare can show a picture check on the visible page.
@@ -632,13 +636,16 @@ class XTapes : MainAPI() {
             if (parent != null) {
                 view.alpha = 0.01f
                 parent.addView(view, ViewGroup.LayoutParams(1, 1))
+                Log.d("XTapes", "Cloudflare check: WebView attached 1x1")
             } else {
-                Log.e("XTapes", "Session WebView: no parent view")
+                Log.e("XTapes", "Cloudflare check: WebView not attached (no parent view)")
             }
+        } else {
+            Log.e("XTapes", "Cloudflare check: WebView not attached (no activity)")
         }
         view
     } catch (e: Exception) {
-        Log.e("XTapes", "Session WebView could not be created: ${e.message}")
+        Log.e("XTapes", "Cloudflare check: WebView could not be created: ${e.javaClass.simpleName} ${e.message}")
         null
     }
 
@@ -677,19 +684,28 @@ class XTapes : MainAPI() {
             val activity = topActivity()
             val context = activity ?: appContext()
             if (context == null) {
-                Log.e("XTapes", "Session WebView: no context available")
+                Log.e("XTapes", "Cloudflare check: no context (activity=null, app=null) for $url")
                 lastError = CHECK_NO_CONTEXT_MESSAGE
+                sessionFailedUntil = System.currentTimeMillis() + SESSION_RETRY_MS
                 return null
             }
-            val view = sessionWebView ?: createSessionWebView(context, activity)?.also { sessionWebView = it }
-                ?: run {
-                    lastError = CHECK_NO_CONTEXT_MESSAGE
-                    return null
-                }
+            Log.d("XTapes", "Cloudflare check: open $url (activity=${activity != null})")
+            // A WebView must be created and attached on the main thread.
+            val view = sessionWebView ?: withContext(Dispatchers.Main) {
+                createSessionWebView(context, activity)
+            }?.also { sessionWebView = it }
+            if (view == null) {
+                Log.e("XTapes", "Cloudflare check: could not create WebView for $url")
+                lastError = CHECK_NO_CONTEXT_MESSAGE
+                sessionFailedUntil = System.currentTimeMillis() + SESSION_RETRY_MS
+                return null
+            }
             // A new check needs images again.
-            runCatching {
-                view.settings.loadsImagesAutomatically = true
-                view.settings.blockNetworkImage = false
+            withContext(Dispatchers.Main) {
+                runCatching {
+                    view.settings.loadsImagesAutomatically = true
+                    view.settings.blockNetworkImage = false
+                }
             }
             val solved = solveChallengeInView(view, url)
             if (solved) {
@@ -697,10 +713,10 @@ class XTapes : MainAPI() {
                 directBlocked = false
                 lastError = ""
                 cachedCookie = cookieFor(url)
-                runCatching { view.settings.userAgentString }.getOrNull()?.takeIf { it.isNotBlank() }
-                    ?.let { webViewUserAgent = it }
                 // Hide the page and stop image loading: the page stays alive for fetch().
                 withContext(Dispatchers.Main) {
+                    runCatching { view.settings.userAgentString }.getOrNull()
+                        ?.takeIf { it.isNotBlank() }?.let { webViewUserAgent = it }
                     runCatching {
                         val parent = view.parent as? ViewGroup
                         val params = view.layoutParams
@@ -714,10 +730,10 @@ class XTapes : MainAPI() {
                         view.settings.blockNetworkImage = true
                     }
                 }
-                Log.d("XTapes", "Cloudflare check passed; session WebView is ready")
+                Log.d("XTapes", "Cloudflare check: result=passed; session WebView is ready")
                 view
             } else {
-                Log.e("XTapes", "Cloudflare check not passed in time for $url")
+                Log.e("XTapes", "Cloudflare check: result=timeout for $url")
                 lastError = CHECK_TIMEOUT_MESSAGE
                 sessionFailedUntil = System.currentTimeMillis() + SESSION_RETRY_MS
                 destroySessionWebView()
@@ -750,7 +766,11 @@ class XTapes : MainAPI() {
 
                     // The user can tap a Turnstile checkbox only on a visible page.
                     fun showView() {
-                        val parent = view.parent as? ViewGroup ?: return
+                        val parent = view.parent as? ViewGroup
+                        if (parent == null) {
+                            Log.e("XTapes", "Cloudflare check: cannot show WebView (not attached) for $url")
+                            return
+                        }
                         runCatching {
                             val height = (view.resources.displayMetrics.heightPixels * 0.7f).toInt()
                             val params = view.layoutParams ?: ViewGroup.LayoutParams(1, 1)
@@ -759,10 +779,12 @@ class XTapes : MainAPI() {
                             parent.updateViewLayout(view, params)
                             view.alpha = 1f
                             view.bringToFront()
-                            Log.d("XTapes", "WebView made visible for the Cloudflare check: $url")
+                            Log.d("XTapes", "Cloudflare check: WebView made visible for $url")
                             runCatching {
                                 Toast.makeText(view.context, CHECK_VISIBLE_MESSAGE, Toast.LENGTH_LONG).show()
                             }
+                        }.onFailure {
+                            Log.e("XTapes", "Cloudflare check: could not show WebView: ${it.message}")
                         }
                     }
 
@@ -783,10 +805,10 @@ class XTapes : MainAPI() {
                                         "document.querySelectorAll('video,audio').forEach(function(e){try{e.muted=true;e.volume=0;}catch(x){}});",
                                         null
                                     )
-                                    Log.d("XTapes", "WebView passed the Cloudflare check after $elapsed ms")
+                                    Log.d("XTapes", "Cloudflare check: result=passed after $elapsed ms")
                                     finish(true)
                                 } else if (elapsed >= SOLVE_TIMEOUT_MS) {
-                                    Log.e("XTapes", "WebView Cloudflare check timeout after $elapsed ms")
+                                    Log.e("XTapes", "Cloudflare check: result=timeout after $elapsed ms")
                                     finish(false)
                                 } else {
                                     main.postDelayed(this, POLL_MS)
@@ -810,8 +832,13 @@ class XTapes : MainAPI() {
                             return target != null && !isSiteOrCloudflareHost(target)
                         }
 
+                        override fun onPageStarted(view: WebView, pageUrl: String?, favicon: Bitmap?) {
+                            Log.d("XTapes", "Cloudflare check: page started $pageUrl")
+                        }
+
                         override fun onPageFinished(view: WebView, pageUrl: String?) {
                             if (done.get()) return
+                            Log.d("XTapes", "Cloudflare check: page finished $pageUrl")
                             // Mute media while the user solves the check.
                             view.evaluateJavascript(
                                 "document.querySelectorAll('video,audio').forEach(function(e){try{e.muted=true;e.volume=0;}catch(x){}});",
@@ -1208,15 +1235,11 @@ return 'wait';})()"""
         const val EMPTY_GRACE_MS = 5_000L
         const val POLL_MS = 1_200L
         const val CHECK_VISIBLE_MESSAGE =
-            "XTapes: Cloudflare check. Tap the checkbox in the page, then wait."
-        const val CHECK_FAILED_MESSAGE =
-            "Cloudflare check needed. Pull to refresh, then solve the check on the page."
-        const val CHECK_TIMEOUT_MESSAGE =
-            "Cloudflare check not passed in time. Pull to refresh and solve the check."
-        const val CHECK_BUSY_MESSAGE =
-            "Cloudflare check is still open. Finish it, then pull to refresh."
-        const val CHECK_NO_CONTEXT_MESSAGE =
-            "Could not open the Cloudflare check. Open XTapes again."
+            "XTapes: solve the Cloudflare check in the page, then wait."
+        const val CHECK_FAILED_MESSAGE = "Cloudflare check needed. Refresh."
+        const val CHECK_TIMEOUT_MESSAGE = "Cloudflare check timed out. Refresh."
+        const val CHECK_BUSY_MESSAGE = "Cloudflare check is open. Solve it."
+        const val CHECK_NO_CONTEXT_MESSAGE = "Cloudflare check could not open."
     }
 
     private suspend fun extractViaWebView(
