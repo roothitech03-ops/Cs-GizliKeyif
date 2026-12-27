@@ -47,6 +47,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
@@ -397,43 +398,64 @@ class HdPornFull : MainAPI() {
 
     /**
      * Send: one send.now link as a list, so it joins the ordered emit.
-     * The page is behind Cloudflare, so the WebView reads it. The file server can bind the
-     * direct link to the WebView agent and cookies, so the probes and the emitted link send
-     * the same ones. A link is emitted even when every probe fails: a missing source is
-     * worse than an unchecked one, and the log says which one it was.
+     * A Send file page is an XFS page behind Cloudflare, and the direct file URL is usually
+     * NOT in its HTML: the page has to POST a form (op=download2&id=<code>) and answers with
+     * a redirect to the file host, or it prepares a download button. v16 only searched the
+     * HTML for .mp4 text, so a page that loaded fine still gave no link and Send
+     * disappeared. v17 does the form POST and also catches the WebView download itself.
      */
     private suspend fun resolveSendOne(sendLink: String, pageUrl: String): List<ExtractorLink> {
         Log.d(name, "Send link: $sendLink")
-        val sendPage = fetchSendPage(sendLink)
-        if (sendPage == null) {
-            Log.e(name, "Send failed for $sendLink: WebView gave no HTML (challenge not solved or timeout)")
+        val fileCode = sendLink.substringAfterLast('/').substringBefore('?')
+        if (fileCode.isBlank()) {
+            Log.e(name, "Send: no file code in $sendLink")
             return emptyList()
         }
-        val media = sendMediaUrls(sendPage.html, sendPage.hits)
-        Log.d(
-            name,
-            "Send page: final=${sendPage.finalUrl} chars=${sendPage.html.length} " +
-                "media=${media.size} hits=${sendPage.hits.size} title='${sendPage.title}' " +
-                "ua=${sendPage.ua}"
-        )
-        if (media.isEmpty()) {
-            Log.e(name, "Send failed for $sendLink: no media URL on ${sendPage.finalUrl} (download page or challenge)")
+        val found = LinkedHashSet<String>()
+        var referer = sendLink
+        var ua = sendUserAgent ?: USER_AGENT
+
+        // 1. Plain request with the agent and cookies of an earlier WebView solve.
+        plainSendPage(sendLink)?.let { page ->
+            ua = page.ua
+            referer = page.finalUrl
+            found.addAll(sendMediaUrls(page.html, page.hits))
+            Log.d(name, "Send plain: final=${page.finalUrl} chars=${page.html.length} media=${found.size} ua=$ua")
+            if (found.isEmpty()) sendFormPost(fileCode, sendLink, ua)?.let { found.add(it) }
+        }
+
+        // 2. WebView: solves Cloudflare, posts the page form, catches the download URL.
+        if (found.isEmpty()) {
+            val page = fetchSendPage(sendLink)
+            if (page == null) {
+                Log.e(name, "Send failed for $sendLink: WebView gave no HTML (challenge not solved or timeout)")
+            } else {
+                ua = page.ua.ifBlank { ua }
+                referer = page.finalUrl
+                found.addAll(sendMediaUrls(page.html, page.hits))
+                Log.d(
+                    name,
+                    "Send page: final=${page.finalUrl} chars=${page.html.length} media=${found.size} " +
+                        "hits=${page.hits.size} title='${page.title}' ua=$ua"
+                )
+                if (found.isEmpty()) sendFormPost(fileCode, sendLink, ua)?.let { found.add(it) }
+                if (found.isEmpty()) found.addAll(sendPageLinks(page.html))
+            }
+        }
+        if (found.isEmpty()) {
+            Log.e(name, "Send failed for $sendLink: no direct file URL after page, form POST and download")
             return emptyList()
         }
-        val referer = sendPage.finalUrl
-        // A Send file host first: a plain .mp4 on some other host is usually an ad.
-        val ordered = media.sortedByDescending { candidate ->
-            val host = runCatching { URI(candidate).host?.lowercase() }.getOrNull().orEmpty()
-            MEDIA_HOSTS.any { host == it || host.endsWith(".$it") }
-        }
-        val webViewUa = sendPage.ua.ifBlank { USER_AGENT }
-        val cookie = webViewCookies(sendPage.finalUrl)
+
+        val candidates = found.toList()
+        val cookie = webViewCookies(sendLink)
         val headers = buildMap {
-            put("User-Agent", webViewUa)
+            put("User-Agent", ua)
             if (cookie.isNotBlank()) put("Cookie", cookie)
             put("Accept", "*/*")
+            put("Referer", sendLink)
         }
-        Log.d(name, "Send: ${ordered.size} candidate(s), ua=$webViewUa, cookie=${cookie.length} chars")
+        val ordered = candidates.sortedByDescending { isSendHost(it) }
         val probes = coroutineScope {
             ordered.map { candidate ->
                 async {
@@ -442,16 +464,21 @@ class HdPornFull : MainAPI() {
                 }
             }.awaitAll()
         }
-        val verified = probes.filter { it.second.ok }.map { it.first }.take(3)
         for ((candidate, probe) in probes) {
             if (!probe.ok) Log.e(name, "Send: probe failed $candidate (${probe.reason})")
         }
-        // No probe passed: show the best guess only, so the list stays clean.
-        val chosen = verified.ifEmpty { ordered.take(1) }
+        val verified = probes.filter { it.second.ok }.map { it.first }.take(3)
+        // An unchecked link goes out only when it is on a Send file host: any other .mp4 on
+        // the page is an ad, and an ad is the black screen to avoid.
+        val chosen = verified.ifEmpty { ordered.filter { isSendHost(it) }.take(1) }
         if (verified.isEmpty()) {
-            Log.e(name, "Send: no probe passed, emitting ${chosen.size} unchecked link(s) for $referer")
+            Log.e(name, "Send: no probe passed, unchecked Send-host link(s): ${chosen.size} for $referer")
         } else {
-            Log.d(name, "Send verified: ${verified.size} of ${media.size} media, referer=$referer")
+            Log.d(name, "Send verified: ${verified.size} of ${candidates.size} candidate(s), referer=$referer")
+        }
+        if (chosen.isEmpty()) {
+            Log.e(name, "Send failed for $sendLink: candidates found but none on a Send host or verified")
+            return emptyList()
         }
         return chosen.map { streamUrl ->
             newExtractorLink(
@@ -465,6 +492,111 @@ class HdPornFull : MainAPI() {
                 this.quality = Qualities.Unknown.value
             }.also { Log.d(name, "Send emitted $streamUrl") }
         }
+    }
+
+    /** A plain read of a Send page with the agent and cookies of an earlier solve. */
+    private suspend fun plainSendPage(url: String): EmbedPage? {
+        val ua = sendUserAgent ?: return null
+        val cookie = webViewCookies(url)
+        if (cookie.isBlank()) return null
+        return try {
+            val response = withTimeoutOrNull(MIRROR_TIMEOUT_MS) {
+                app.get(
+                    url,
+                    headers = mapOf(
+                        "User-Agent" to ua,
+                        "Cookie" to cookie,
+                        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                    ),
+                    referer = "$mainUrl/",
+                    allowRedirects = true,
+                    timeout = MIRROR_TIMEOUT_MS
+                )
+            } ?: return null
+            val body = response.text
+            val challenge = body.isBlank() || isChallengeHtml(body)
+            if (response.code !in 200..299 || challenge) {
+                Log.d(name, "Send plain: HTTP ${response.code} challenge=$challenge for $url")
+                null
+            } else {
+                EmbedPage(body, response.url, ua)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(name, "Send plain failed for $url: ${e.javaClass.simpleName} ${e.message}")
+            null
+        }
+    }
+
+    /**
+     * The XFS form POST. A Send page answers it with a redirect to the file host, so the
+     * Location header is the direct file URL.
+     */
+    private suspend fun sendFormPost(fileCode: String, referer: String, ua: String): String? {
+        val cookie = webViewCookies(referer)
+        val headers = buildMap {
+            put("User-Agent", ua)
+            put("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            put("Referer", referer)
+            put("Origin", "https://send.now")
+            if (cookie.isNotBlank()) put("Cookie", cookie)
+        }
+        return try {
+            val response = withTimeoutOrNull(MIRROR_TIMEOUT_MS) {
+                app.post(
+                    "https://send.now/",
+                    headers = headers,
+                    data = mapOf(
+                        "op" to "download2",
+                        "id" to fileCode,
+                        "rand" to "",
+                        "referer" to "",
+                        "method_free" to "",
+                        "method_premium" to "",
+                        "download_a" to "CONTINUE"
+                    ),
+                    referer = referer,
+                    allowRedirects = false,
+                    timeout = MIRROR_TIMEOUT_MS
+                )
+            }
+            val location = response?.headers?.get("location")
+            Log.d(name, "Send form POST -> HTTP ${response?.code ?: -1} location=$location")
+            location?.trim()?.takeIf { isPlayableMedia(it) || isSendHost(it) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(name, "Send form POST failed: ${e.javaClass.simpleName} ${e.message}")
+            null
+        }
+    }
+
+    /** Ready file links in a Send page: #direct_link a, a#downloadbtn and file-host anchors. */
+    private fun sendPageLinks(html: String): List<String> {
+        val doc = Jsoup.parse(html)
+        return doc.select(
+            "#direct_link a[href], a#downloadbtn[href], a[href*=sendcdn], a[href*=datatransfer], " +
+                "a[href*=filescdn], a[href*=usercdn], a[href*=download-send]"
+        ).mapNotNull { el -> fixUrlNull(el.attr("href")) }
+            .filter { isPlayableMedia(it) || isSendHost(it) }
+            .distinct()
+    }
+
+    private fun isSendHost(url: String): Boolean {
+        val host = runCatching { URI(url).host?.lowercase() }.getOrNull() ?: return false
+        return SEND_FILE_HOSTS.any { host == it || host.endsWith(".$it") }
+    }
+
+    /** Builds and submits the Send form inside the page, so the page session does the POST. */
+    private fun sendSubmitJs(action: String, fields: Map<String, String>): String {
+        val inputs = fields.entries.joinToString("") { (key, value) ->
+            "var i=document.createElement('input');i.type='hidden';i.name=" + JSONObject.quote(key) +
+                ";i.value=" + JSONObject.quote(value) + ";f.appendChild(i);"
+        }
+        return "(function(){var f=document.createElement('form');f.method='POST';f.action=" +
+            JSONObject.quote(action) + ";f.style.display='none';" + inputs +
+            "document.body.appendChild(f);f.submit();return 'submitted';})()"
     }
 
     /** Every cookie the WebView holds for the Send page and its file host. */
@@ -767,7 +899,6 @@ class HdPornFull : MainAPI() {
             Log.e(name, "DoodStream: no host for ${response.url}")
             return emptyList()
         }
-        val expiry = match.groupValues[1]
         val token = match.groupValues[2]
         val base = app.get(
             "https://$host${match.value}",
@@ -779,12 +910,20 @@ class HdPornFull : MainAPI() {
             Log.e(name, "DoodStream: pass_md5 gave no file URL for ${response.url}")
             return emptyList()
         }
-        val direct = if (token.isNotEmpty() && expiry.isNotEmpty()) {
-            "$base?token=$token&expiry=${expiry}000"
-        } else {
-            base
+        // The file path is the base plus ten random characters, then the token, exactly as
+        // the shared extractor builds it. v16 added "?token=..&expiry=.." without the ten
+        // characters, so the CDN answered with an error/ad clip instead of the film.
+        val direct = base + doodRandom() + "?token=" + token
+        val referer = "https://$host/"
+        val headers = mapOf("User-Agent" to LULU_UA)
+        val probe = probeMedia(direct, referer, isVideo = true, baseHeaders = headers)
+        Log.d(name, "DoodStream link: $direct (probe=${probe.reason}, referer=$referer)")
+        if (!probe.ok) {
+            // A link that is not video bytes is an ad or an error page: let the shared
+            // extractor try, and never show this one.
+            Log.e(name, "DoodStream: link did not answer as video (${probe.reason}), shared extractor may retry")
+            return emptyList()
         }
-        Log.d(name, "DoodStream link: $direct (referer=https://$host/)")
         return listOf(
             newExtractorLink(
                 source = name,
@@ -792,11 +931,16 @@ class HdPornFull : MainAPI() {
                 url = direct,
                 type = ExtractorLinkType.VIDEO
             ) {
-                this.referer = "https://$host/"
-                this.headers = mapOf("User-Agent" to LULU_UA)
+                this.referer = referer
+                this.headers = headers
                 this.quality = Qualities.Unknown.value
             }
         )
+    }
+
+    /** Ten random letters and digits, the part DoodStream needs in the file path. */
+    private fun doodRandom(): String = buildString {
+        repeat(10) { append(DOOD_ALPHABET.random()) }
     }
 
     private fun isDoodUrl(url: String): Boolean =
@@ -946,8 +1090,9 @@ class HdPornFull : MainAPI() {
                     visibleAfterMs = SEND_VISIBLE_AFTER_MS,
                     settleMs = SEND_JS_DELAY_MS,
                     allowedHosts = SEND_HOSTS,
-                    logLabel = "Send"
-                )
+                    logLabel = "Send",
+                    harvestJs = SEND_HARVEST_JS
+                )?.also { page -> if (page.ua.isNotBlank()) sendUserAgent = page.ua }
             }
         } finally {
             solveMutex.unlock()
@@ -970,8 +1115,9 @@ class HdPornFull : MainAPI() {
         settleMs: Long,
         allowedHosts: List<String>,
         logLabel: String,
-        userAgentOverride: String? = null
-    ): EmbedPage? = withTimeoutOrNull(timeoutMs + 3000L) {
+        userAgentOverride: String? = null,
+        harvestJs: String? = null
+    ): EmbedPage? = withTimeoutOrNull(timeoutMs + HARVEST_EXTRA_MS + 3000L) {
         suspendCancellableCoroutine { cont ->
             Handler(Looper.getMainLooper()).post {
                 val main = Handler(Looper.getMainLooper())
@@ -982,6 +1128,11 @@ class HdPornFull : MainAPI() {
                 val hits = java.util.Collections.synchronizedList(mutableListOf<String>())
                 val start = System.currentTimeMillis()
                 var madeVisible = false
+                // A page with a harvest can post a form, and that costs extra time.
+                val limitMs = timeoutMs + if (harvestJs != null) HARVEST_EXTRA_MS else 0L
+                var harvests = 0
+                var lastHtml = ""
+                var lastTitle = ""
 
                 fun destroyView() {
                     if (destroyed) return
@@ -1022,6 +1173,23 @@ class HdPornFull : MainAPI() {
                 }
                 runCatching { CookieManager.getInstance().setAcceptCookie(true) }
                 runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(view, true) }
+                // A Send file link starts a download. The URL in it is the direct file.
+                view.setDownloadListener { dlUrl, _, _, _, _ ->
+                    if (dlUrl.isNullOrBlank() || done.get()) return@setDownloadListener
+                    if (!hits.contains(dlUrl)) hits.add(dlUrl)
+                    Log.d(name, "$logLabel WebView download $dlUrl")
+                    main.post {
+                        finish(
+                            EmbedPage(
+                                lastHtml,
+                                url,
+                                runCatching { view.settings.userAgentString }.getOrNull().orEmpty(),
+                                hits.toList(),
+                                lastTitle
+                            )
+                        )
+                    }
+                }
 
                 if (activity != null) {
                     try {
@@ -1079,7 +1247,51 @@ class HdPornFull : MainAPI() {
                                 "title='$pageTitle', state=$state, challenge=$challenge, " +
                                 "media=${hits.size}, ready=$ready, ua=$ua"
                         )
-                        if (ready || usedMs >= timeoutMs) {
+                        if (html != null) {
+                            lastHtml = html
+                            lastTitle = pageTitle
+                        }
+                        val page = html?.let { EmbedPage(it, finalUrl, ua, hits.toList(), pageTitle) }
+                        if (ready && harvestJs != null && html != null && harvests < MAX_HARVESTS) {
+                            harvests += 1
+                            // Read the ready page: its file links and its form.
+                            view.evaluateJavascript(harvestJs) { harvestRaw ->
+                                if (done.get() || !cont.isActive) return@evaluateJavascript
+                                val harvested = runCatching {
+                                    val inner = JSONObject("{\"v\":$harvestRaw}").getString("v")
+                                    JSONObject(inner)
+                                }.getOrNull()
+                                val media: JSONArray? = harvested?.optJSONArray("media")
+                                var mediaCount = 0
+                                if (media != null) {
+                                    for (i in 0 until media.length()) {
+                                        val u = media.optString(i)
+                                        if (u.isBlank() || !isPlayableMedia(u)) continue
+                                        mediaCount += 1
+                                        if (!hits.contains(u)) {
+                                            hits.add(u)
+                                            Log.d(name, "$logLabel harvest media $u")
+                                        }
+                                    }
+                                }
+                                val submit = harvested?.optJSONObject("submit")
+                                if (mediaCount > 0) {
+                                    Log.d(name, "$logLabel harvest found $mediaCount file link(s)")
+                                    finish(page)
+                                } else if (submit != null) {
+                                    val action = submit.optString("action").ifBlank { finalUrl }
+                                    val fields = submit.optJSONObject("fields")
+                                    val map = LinkedHashMap<String, String>()
+                                    fields?.keys()?.forEach { key -> map[key] = fields.optString(key) }
+                                    Log.d(name, "$logLabel posts its form to $action with ${map.keys}")
+                                    view.evaluateJavascript(sendSubmitJs(action, map), null)
+                                    poll?.let { main.postDelayed(it, POLL_MS) }
+                                } else {
+                                    Log.d(name, "$logLabel harvest: no file link and no form")
+                                    finish(page)
+                                }
+                            }
+                        } else if (ready || usedMs >= limitMs) {
                             if (!ready) {
                                 Log.e(
                                     name,
@@ -1087,7 +1299,7 @@ class HdPornFull : MainAPI() {
                                         "(state=$state, challenge=$challenge, chars=${html?.length ?: 0})"
                                 )
                             }
-                            finish(html?.let { EmbedPage(it, finalUrl, ua, hits.toList(), pageTitle) })
+                            finish(page)
                         } else {
                             poll?.let { main.postDelayed(it, POLL_MS) }
                         }
@@ -1112,6 +1324,23 @@ class HdPornFull : MainAPI() {
                         request: WebResourceRequest?
                     ): Boolean {
                         val u = request?.url?.toString() ?: return false
+                        if (harvestJs != null && isPlayableMedia(u)) {
+                            // The file host answered the form: keep the URL and stop here.
+                            if (!hits.contains(u)) hits.add(u)
+                            Log.d(name, "$logLabel WebView reached file $u")
+                            main.post {
+                                finish(
+                                    EmbedPage(
+                                        lastHtml,
+                                        u,
+                                        runCatching { view.settings.userAgentString }.getOrNull().orEmpty(),
+                                        hits.toList(),
+                                        lastTitle
+                                    )
+                                )
+                            }
+                            return true
+                        }
                         if (isAllowedHost(u, allowedHosts)) return false
                         Log.d(name, "$logLabel WebView blocked navigation to $u")
                         return true
@@ -1155,10 +1384,10 @@ class HdPornFull : MainAPI() {
                 main.postDelayed(poll, settleMs + 1500L)
                 main.postDelayed({
                     if (!done.get()) {
-                        Log.e(name, "$logLabel WebView hard timeout after $timeoutMs ms for $url")
+                        Log.e(name, "$logLabel WebView hard timeout after $limitMs ms for $url")
                     }
                     finish(null)
-                }, timeoutMs)
+                }, limitMs)
 
                 cont.invokeOnCancellation {
                     main.post {
@@ -1802,13 +2031,57 @@ class HdPornFull : MainAPI() {
         )
         val SEND_HOSTS = listOf(
             "send.now", "sendcm.com", "datatransfer.to", "sendcdn.com", "filescdn.com",
-            "filescdn.net", "download-send.com", "cloudflare.com"
+            "filescdn.net", "download-send.com", "usercdn.com", "cloudflare.com"
         )
 
         /** Hosts Send uses for direct files; other .mp4 links on the page are ads or text. */
         val MEDIA_HOSTS = listOf(
-            "datatransfer.to", "sendcdn.com", "filescdn.com", "filescdn.net", "download-send.com"
+            "datatransfer.to", "sendcdn.com", "filescdn.com", "filescdn.net", "download-send.com",
+            "usercdn.com"
         )
+
+        /** Send file hosts only: an unchecked link from here is still a file, not an ad. */
+        val SEND_FILE_HOSTS = listOf(
+            "datatransfer.to", "sendcdn.com", "filescdn.com", "filescdn.net", "download-send.com",
+            "usercdn.com", "send.now"
+        )
+
+        /** Extra time for the Send page form post and the redirect after it. */
+        const val HARVEST_EXTRA_MS = 20_000L
+        /** Max page reads with the harvest script before the WebView gives up. */
+        const val MAX_HARVESTS = 2
+
+        /** DoodStream file path alphabet. */
+        const val DOOD_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+        /** Agent of the last Send page that loaded, so a plain retry matches it. */
+        @Volatile var sendUserAgent: String? = null
+
+        /**
+         * Runs in a ready Send page: returns its file links, or the form to post.
+         * {"media":[..],"submit":{"action":..,"fields":{..}}}
+         */
+        val SEND_HARVEST_JS = """(function(){
+function abs(h){try{return new URL(h,location.href).href}catch(e){return ''}}
+function isFile(h){return /\.(mp4|mkv|m3u8)(\?|$)/i.test(h)||/sendcdn|datatransfer|filescdn|download-send|usercdn/i.test(h)}
+var out={media:[],submit:null,title:document.title||'',url:location.href};
+var seen={};
+Array.prototype.forEach.call(document.querySelectorAll('a[href]'),function(a){
+var h=abs(a.getAttribute('href'));if(h&&isFile(h)&&!seen[h]){seen[h]=1;out.media.push(h)}});
+if(!out.media.length){
+var code=location.pathname.split('/').filter(Boolean).pop()||'';
+var cont=document.querySelector('input[name=download_a]');
+var form=null;
+Array.prototype.forEach.call(document.querySelectorAll('form'),function(f){if(!form&&f.querySelector('input[name=id]'))form=f});
+var action=form?abs(form.getAttribute('action')):'';
+var fields={};
+if(cont){fields={'download_a':(cont.getAttribute('value')||'CONTINUE')};action=action||location.href}
+else if(form){Array.prototype.forEach.call(form.querySelectorAll('input[name]'),function(i){fields[i.getAttribute('name')]=i.getAttribute('value')||''});
+if(!fields['op'])fields['op']='download2';if(!fields['id'])fields['id']=code;
+if(!fields['rand'])fields['rand']='';if(!fields['referer'])fields['referer']='';}
+if(action&&Object.keys(fields).length){out.submit={action:action,fields:fields}}
+}
+return JSON.stringify(out);})()"""
 
         /** One page read: JSON with ready/wait, title, URL and HTML. */
         val PAGE_CHECK_JS = """(function(){

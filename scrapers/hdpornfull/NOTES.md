@@ -88,3 +88,24 @@ Files:
   the emitted link, and it emits the best candidate even when no probe passes.
 - Old `MEDIA_HOSTS` list (datatransfer.to, sendcdn.com, ...) was too narrow: any host with a
   `.mp4`/`.m3u8`/`.mkv` path now counts, so a new Send CDN host no longer hides the source.
+
+## v17 live checks (2026-12-27, VM)
+- Send is an XFS page. The direct file URL is usually NOT in the HTML: the page must POST a
+  form (`op=download2&id=<code>&rand=&referer=&method_free=&method_premium=`) and answers
+  with a redirect to the file host (see Cyberdrop-DL `send_now.py`, ResolveURL `send.py`).
+  v16 only searched the HTML for `.mp4` text, so a page that loaded fine still gave nothing.
+  Live: `https://send.now/pqlp6ibqusbp` and `?download=1` -> 403 `cf-mitigated: challenge`
+  from the VM, so the form flow itself can only be tested on the phone.
+  The official `/api/file/direct_link` needs a paid key, so the plugin does not use it.
+- DoodStream built link form (upstream `DoodExtractor.kt`): `pass_md5 body + 10 random
+  letters/digits + "?token=" + token`, no `expiry`. v16 sent `body?token=..&expiry=..000`
+  without the ten characters, which the CDN answers with an error/ad clip.
+  Live: `doodstream.com/e/bc3egt06ubuq` -> 301 `my3cloud.com` + Turnstile for this IP, so
+  the `pass_md5` step still cannot be checked here.
+- StreamTape: `get_video?id=Pvm2R4eLWqi0v2w&...&stream=1` -> 302 -> `tapecontent.net` 206
+  `video/mp4` (1024 B range read).
+- LuluStream 8mfgg12b5u21: embed 200 at `luplaylu.com`, master 200
+  (`application/vnd.apple.mpegurl`), child playlist 200 (44617 B, `#EXT-X-KEY` AES-128),
+  first segment 206 `video/MP2T`, all with Chrome/149 `USER_AGENT` and the embed referer.
+- The unpacked LuluStream page has one `sources` file only (the real `hls2` master); `vast`
+  appears only as local variable names, so no ad playlist is picked up.
