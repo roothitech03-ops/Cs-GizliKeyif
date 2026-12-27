@@ -69,3 +69,22 @@ Files:
 - DoodStream `https://doodstream.com/e/bc3egt06ubuq` -> 301 `my3cloud.com`, Turnstile captcha
   for this datacenter IP, so `pass_md5` could not be read here. A phone on mobile data should pass.
 - Site pages still answer 403 from the VM, so mirror lists were taken from the sample page.
+
+## v16 live checks (2026-12-27, VM)
+- LuluStream token is bound to the **exact** user agent of the embed request, not only to a
+  browser family: embed fetched with Chrome/120 -> master 200 with Chrome/120, but 403 with
+  Chrome/149, with the Android WebView agent, with `okhttp/4.12.0` and with no agent at all.
+  Referer and Origin do not matter (hdpornfull, luplaylu, lulustream, none: all 200).
+- The app's own constant `com.lagradost.cloudstream3.USER_AGENT` is Chrome/149.0.0.0 desktop.
+  The player uses it (`CS3IPlayer.createOnlineSource`/`createVideoSource` fall back to it), so
+  v16 fetches the embed, reads the playlist and emits the link all with `USER_AGENT`.
+  v15 used Chrome/120 for the token and the player sent its own agent -> 403 on the CDN.
+- With `USER_AGENT` (Chrome/149): 8mfgg12b5u21 and bdy1l1bwv03s both give embed 200 at
+  luplaylu.com, master 200 (`application/vnd.apple.mpegurl`), child playlist 200 (37-44 kB,
+  `#EXT-X-KEY` AES-128 key URL), first segment 206 (1 kB range).
+- send.now answers 403 "Just a moment..." (Cloudflare) to plain HTTP from the VM for
+  `https://send.now/pqlp6ibqusbp`, so Send still needs the phone WebView. The direct file
+  link can be bound to the WebView agent and cookies, so v16 sends both in the probe and in
+  the emitted link, and it emits the best candidate even when no probe passes.
+- Old `MEDIA_HOSTS` list (datatransfer.to, sendcdn.com, ...) was too narrow: any host with a
+  `.mp4`/`.m3u8`/`.mkv` path now counts, so a new Send CDN host no longer hides the source.
