@@ -2,11 +2,18 @@ package com.kraptor
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.Dialog
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.view.Gravity
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.WebSettings
 import android.webkit.WebResourceError
@@ -14,6 +21,10 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONObject
 import org.jsoup.Jsoup
@@ -626,6 +637,7 @@ class XTapes : MainAPI() {
         view.settings.loadsImagesAutomatically = true
         view.settings.blockNetworkImage = false
         view.settings.cacheMode = WebSettings.LOAD_DEFAULT
+        usePhoneViewport(view)
         // Native user agent: Cloudflare binds its cookie to it.
         runCatching { webViewUserAgent = view.settings.userAgentString }
         runCatching { CookieManager.getInstance().setAcceptCookie(true) }
@@ -757,15 +769,60 @@ class XTapes : MainAPI() {
                     val done = AtomicBoolean(false)
                     val start = System.currentTimeMillis()
                     var poll: Runnable? = null
+                    val activity = topActivity()
+                    var dialogRef: Dialog? = null
 
                     fun finish(ok: Boolean) {
                         if (!done.compareAndSet(false, true)) return
                         poll?.let { main.removeCallbacks(it) }
+                        val popup = dialogRef
+                        dialogRef = null
+                        if (popup != null) {
+                            Log.d("XTapes", "Cloudflare check: popup closed")
+                            runCatching { popup.dismiss() }
+                        }
+                        // Move the WebView back to the activity at 1x1 so the shared
+                        // session keeps running after the popup closes.
+                        runCatching {
+                            (view.parent as? ViewGroup)?.removeView(view)
+                            val host = if (activity != null) {
+                                (activity.window?.decorView as? ViewGroup)
+                                    ?: activity.findViewById<ViewGroup>(android.R.id.content)
+                            } else {
+                                null
+                            }
+                            if (host != null) {
+                                view.alpha = 0.01f
+                                host.addView(view, ViewGroup.LayoutParams(1, 1))
+                            }
+                        }
                         if (cont.isActive) cont.resume(ok)
                     }
 
                     // The user can tap a Turnstile checkbox only on a visible page.
                     fun showView() {
+                        Log.d("XTapes", "Cloudflare check: WebView made visible for $url")
+                        runCatching { view.evaluateJavascript(VIEWPORT_JS, null) }
+                        // Prefer a readable popup card over the app. Fall back to the old
+                        // attached view when the popup cannot be created.
+                        val popup = try {
+                            if (activity != null) {
+                                showChallengeDialog(activity, view) {
+                                    Log.d("XTapes", "Cloudflare check: popup closed by user")
+                                    finish(false)
+                                }
+                            } else {
+                                null
+                            }
+                        } catch (e: Exception) {
+                            Log.e("XTapes", "Cloudflare check: popup failed: ${e.javaClass.simpleName} ${e.message}")
+                            null
+                        }
+                        if (popup != null) {
+                            dialogRef = popup
+                            Log.d("XTapes", "Cloudflare check: popup shown for $url")
+                            return
+                        }
                         val parent = view.parent as? ViewGroup
                         if (parent == null) {
                             Log.e("XTapes", "Cloudflare check: cannot show WebView (not attached) for $url")
@@ -779,7 +836,6 @@ class XTapes : MainAPI() {
                             parent.updateViewLayout(view, params)
                             view.alpha = 1f
                             view.bringToFront()
-                            Log.d("XTapes", "Cloudflare check: WebView made visible for $url")
                             runCatching {
                                 Toast.makeText(view.context, CHECK_VISIBLE_MESSAGE, Toast.LENGTH_LONG).show()
                             }
@@ -792,6 +848,7 @@ class XTapes : MainAPI() {
                     val pollRunnable = object : Runnable {
                         override fun run() {
                             if (done.get() || !cont.isActive) return
+                            runCatching { view.evaluateJavascript(VIEWPORT_JS, null) }
                             view.evaluateJavascript(READY_JS) { state ->
                                 if (done.get() || !cont.isActive) return@evaluateJavascript
                                 val elapsed = System.currentTimeMillis() - start
@@ -883,6 +940,116 @@ class XTapes : MainAPI() {
         val host = runCatching { URI(url).host?.lowercase() }.getOrNull() ?: return false
         return host == "xtapes.tw" || host.endsWith(".xtapes.tw") ||
             host == "cloudflare.com" || host.endsWith(".cloudflare.com")
+    }
+
+    /**
+     * Places the WebView in a dark rounded popup card over the app, with a title, a short
+     * hint, a green progress bar and a Close button. The user taps the Cloudflare checkbox
+     * in the card. [onClose] runs when the user dismisses the popup.
+     */
+    private fun showChallengeDialog(activity: Activity, web: WebView, onClose: () -> Unit): Dialog? {
+        val density = activity.resources.displayMetrics.density
+        fun dp(v: Int) = (v * density + 0.5f).toInt()
+
+        val dialog = Dialog(activity)
+        val card = LinearLayout(activity)
+        card.orientation = LinearLayout.VERTICAL
+        card.setPadding(dp(16), dp(16), dp(16), dp(16))
+        card.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(18).toFloat()
+            setColor(0xFF17171B.toInt())
+        }
+
+        val header = LinearLayout(activity)
+        header.orientation = LinearLayout.HORIZONTAL
+        header.gravity = Gravity.CENTER_VERTICAL
+        val title = TextView(activity).apply {
+            text = "Cloudflare check"
+            setTextColor(Color.WHITE)
+            textSize = 18f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        header.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val close = TextView(activity).apply {
+            text = "Close"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(0xFF3A3A42.toInt())
+            }
+            setOnClickListener {
+                runCatching { dialog.dismiss() }
+                onClose()
+            }
+        }
+        header.addView(close, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        card.addView(header, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        val hint = TextView(activity).apply {
+            text = "Tap the checkbox to continue"
+            setTextColor(0xFFB0B0B8.toInt())
+            textSize = 13f
+            setPadding(0, dp(4), 0, dp(10))
+        }
+        card.addView(hint, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        val bar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            progressTintList = ColorStateList.valueOf(0xFF34C759.toInt())
+        }
+        card.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(4)))
+
+        val holder = FrameLayout(activity).apply {
+            setBackgroundColor(Color.WHITE)
+            setPadding(0, dp(8), 0, 0)
+        }
+        val metrics = activity.resources.displayMetrics
+        val holderHeight = minOf((metrics.heightPixels * 0.62f).toInt(), dp(430))
+        card.addView(holder, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, holderHeight))
+
+        dialog.setContentView(card)
+        dialog.setCancelable(true)
+        dialog.setCanceledOnTouchOutside(false)
+        dialog.setOnCancelListener {
+            onClose()
+        }
+        dialog.window?.let { w ->
+            w.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            w.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            w.setDimAmount(0.7f)
+        }
+        dialog.show()
+        dialog.window?.let { w ->
+            w.setGravity(Gravity.CENTER)
+            w.setLayout((metrics.widthPixels * 0.92f).toInt(), WindowManager.LayoutParams.WRAP_CONTENT)
+        }
+
+        // Move the WebView into the card only after the dialog is up, so a failure
+        // leaves the old attached view untouched.
+        (web.parent as? ViewGroup)?.removeView(web)
+        web.alpha = 1f
+        web.layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        )
+        holder.addView(web)
+        return dialog
+    }
+
+    /** Phone-like WebView layout: page fits the card at screen width, pinch zoom allowed. */
+    private fun usePhoneViewport(view: WebView) {
+        runCatching {
+            view.settings.useWideViewPort = true
+            view.settings.loadWithOverviewMode = true
+            view.settings.setSupportZoom(true)
+            view.settings.builtInZoomControls = true
+            view.settings.displayZoomControls = false
+            view.settings.textZoom = 100
+        }
     }
 
     private suspend fun evaluateJs(view: WebView, script: String, timeoutMs: Long): String? =
@@ -1089,6 +1256,14 @@ class XTapes : MainAPI() {
             }
         }
     }
+
+    /** Forces a phone-width layout so the challenge text and checkbox are readable. */
+    private val VIEWPORT_JS = """(function(){try{
+var m=document.querySelector('meta[name=viewport]');
+if(!m){m=document.createElement('meta');m.setAttribute('name','viewport');document.head.appendChild(m);}
+if(!/width\s*=\s*device-width/i.test(m.getAttribute('content')||'')){
+m.setAttribute('content','width=device-width, initial-scale=1');}
+}catch(e){}})()"""
 
     private val READY_JS = """(function(){var t=(document.title||'').toLowerCase();
 if(t.indexOf('just a moment')>=0||t.indexOf('attention required')>=0||t.indexOf('verifying')>=0)return 'wait';
