@@ -109,3 +109,23 @@ Files:
   first segment 206 `video/MP2T`, all with Chrome/149 `USER_AGENT` and the embed referer.
 - The unpacked LuluStream page has one `sources` file only (the real `hls2` master); `vast`
   appears only as local variable names, so no ad playlist is picked up.
+
+## v18 manual Cloudflare popup (2026-12-30)
+- The old manual challenge view was the WebView moved from 1x1 to full-width, 70% height, only
+  after a wait, on top of the app. On the phone it looked like a separate desktop page zoomed
+  out, and the checkbox was hard to tap.
+- v18 shows the challenge in a `Dialog`: dimmed backdrop, dark rounded card at 92% screen width,
+  title "Cloudflare check", line "Tap the checkbox to continue", green progress bar, the WebView
+  in a white box (62% screen height, max 430dp), and a Close button. Close or Back stops the
+  load and returns null, so the short error shows.
+- WebView layout is phone-like: `useWideViewPort`, `loadWithOverviewMode`, pinch zoom on, and
+  `VIEWPORT_JS` adds/updates `<meta name=viewport content="width=device-width, initial-scale=1">`
+  on every poll so the challenge is laid out at screen width.
+- Same popup in both `renderWithWebView` (site pages) and `openPageInWebView` (Send/Lulu).
+  The old 1x1 decor attach stays, and if the dialog cannot be created the old full-width view
+  is used as fallback. The same WebView and cookies are reused after it closes.
+- Log lines under `HdPornFull`: `challenge popup shown for ..`, `challenge popup closed`,
+  `challenge popup closed by user`, `challenge popup failed: ..` (and `$logLabel challenge popup ..`
+  for the Send/Lulu WebView).
+- Not checked on a device here: popup visuals, checkbox tap and the layout after closing. Only
+  `:HdPornFull:compileDebugKotlin` was run on the VM.
